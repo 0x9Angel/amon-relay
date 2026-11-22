@@ -2,6 +2,12 @@
 
 set -euo pipefail
 
+for amon_name in OPERATOR TIER ENROLL_TOKEN PORT COUNTRY AUTHORITY_URL EXTRA_AUTHORITY_URLS AUTHORITY_SET ADVERTISE_IP ADVERTISE_ADDR RENDEZVOUS QUORUM_NEEDED; do
+  amon_value="$(printenv "AMON_${amon_name}" || true)"
+  if [[ -n "$amon_value" ]]; then export "GOTHAM_${amon_name}=${amon_value}"; fi
+done
+unset amon_name amon_value
+
 AUTHORITY_URL="${GOTHAM_AUTHORITY_URL:-http://144.24.205.188:8443}"
 EXTRA_AUTHORITY_URLS="${GOTHAM_EXTRA_AUTHORITY_URLS:-http://84.235.232.196:8443 http://84.235.228.107:8443}"
 TIER="${GOTHAM_TIER:-mix}"
@@ -25,9 +31,9 @@ LOG_DIR=/var/log/gotham
 RELAY_USER=gotham
 
 [[ "$(id -u)" -eq 0 ]] || { echo "Run as root: sudo bash $0"; exit 1; }
-case "$TIER" in entry|mix|exit) ;; *) echo "[!] GOTHAM_TIER must be entry|mix|exit (got '$TIER')"; exit 1;; esac
+case "$TIER" in entry|mix|exit) ;; *) echo "[!] AMON_TIER must be entry|mix|exit (got '$TIER')"; exit 1;; esac
 if [[ -z "$OPERATOR" ]]; then
-    echo "[!] GOTHAM_OPERATOR is required and was not set."
+    echo "[!] AMON_OPERATOR is required and was not set."
     echo
     echo "    Clients refuse to build a path through two relays unless they can"
     echo "    prove the relays belong to DIFFERENT operators, and a relay with no"
@@ -35,19 +41,19 @@ if [[ -z "$OPERATOR" ]]; then
     echo "    report itself healthy, and never carry a single packet."
     echo
     echo "    Re-run with a public nickname, e.g.:"
-    echo "      sudo GOTHAM_OPERATOR=your-name bash $0"
+    echo "      sudo AMON_OPERATOR=your-name bash $0"
     echo
     echo "    Use the SAME value on every relay you run, so the network can tell"
     echo "    your machines apart from everyone else's."
     exit 1
 fi
 [[ "$OPERATOR" =~ ^[A-Za-z0-9._-]{1,32}$ ]] || {
-    echo "[!] GOTHAM_OPERATOR must be 1 to 32 characters from A-Z a-z 0-9 . _ -"
+    echo "[!] AMON_OPERATOR must be 1 to 32 characters from A-Z a-z 0-9 . _ -"
     echo "    (got '$OPERATOR')"
     exit 1
 }
 [[ "$PORT" =~ ^[0-9]{1,5}$ ]] && (( PORT >= 1 && PORT <= 65535 )) || {
-    echo "[!] GOTHAM_PORT must be a number from 1 to 65535 (got '$PORT')"
+    echo "[!] AMON_PORT must be a number from 1 to 65535 (got '$PORT')"
     exit 1
 }
 echo "[1/7] Installing dependencies..."
@@ -123,14 +129,14 @@ if [[ "$MODE" == "rendezvous" ]]; then
     if ! pick_rendezvous; then
         echo "[!] No rendezvous point is currently available from $AUTHORITY_URL."
         echo "    An operator must run a public relay with --rendezvous-capable, OR"
-        echo "    set GOTHAM_ADVERTISE_IP=<reachable.ip> if you CAN port-forward UDP $PORT."
+        echo "    set AMON_ADVERTISE_IP=<reachable.ip> if you CAN port-forward UDP $PORT."
         exit 1
     fi
     echo "    Rendezvous relay: $R_ADDR"
     EXTRA+=" --rendezvous-key $R_KEM --rendezvous-addr $R_ADDR"
     ADVERTISE_ADDR="${ADVERTISE_IP:-127.0.0.1}:$PORT"
 else
-    [[ -n "$ADVERTISE_IP" ]] || { echo "[!] Could not auto-detect a public IP. Re-run with GOTHAM_ADVERTISE_IP=<your.public.ip>, or GOTHAM_RENDEZVOUS=on to use a rendezvous point."; exit 1; }
+    [[ -n "$ADVERTISE_IP" ]] || { echo "[!] Could not auto-detect a public IP. Re-run with AMON_ADVERTISE_IP=<your.public.ip>, or AMON_RENDEZVOUS=on to use a rendezvous point."; exit 1; }
     echo "    Directly reachable — advertising $ADVERTISE_IP:$PORT/udp."
     ADVERTISE_ADDR="$ADVERTISE_IP:$PORT"
 fi
@@ -249,7 +255,7 @@ else
         echo " Most common cause: UDP port $PORT is not reachable from the internet"
         echo " (router port-forward missing, or CGNAT). The authority must reach"
         echo " $ADVERTISE_ADDR/udp. If you are behind CGNAT / 4G-5G, re-run with"
-        echo " GOTHAM_RENDEZVOUS=on to enrol via a rendezvous point instead."
+        echo " AMON_RENDEZVOUS=on to enrol via a rendezvous point instead."
     else
         echo " In rendezvous mode: check the rendezvous relay ${R_ADDR:-?} is up and"
         echo " that outbound UDP to it is not blocked. Logs: tail -F $LOG_DIR/relay.log"

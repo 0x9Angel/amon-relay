@@ -13,9 +13,10 @@ network's code, and its documentation, are in
 depends on the messenger.
 
 Before Amon Messenger 2.5.0, the network was called Gotham and the messenger
-Crypto. Crates, programs, environment variables and folders keep those names,
-for example `crypto-gotham-relay`, `gotham-relay`, `GOTHAM_OPERATOR` and
-`/opt/gotham`.
+Crypto. Crates, programs and folders keep those names, for example
+`crypto-gotham-relay`, `gotham-relay` and `/opt/gotham`. The installers read
+`AMON_*` variables, such as `AMON_OPERATOR`; the former `GOTHAM_*` names still
+work.
 
 ---
 
@@ -169,12 +170,12 @@ also
 [`docs/running-a-cgnat-relay.md`](https://github.com/0x9Angel/amon-network/blob/main/docs/running-a-cgnat-relay.md)
 in amon-network, and the installers in [`infra/scripts/`](infra/scripts/).
 
-`GOTHAM_OPERATOR` is required and the installer refuses without it: an
+`AMON_OPERATOR` is required and the installer refuses without it: an
 unlabelled relay is never selected by path selection, so it would burn your
 bandwidth while looking perfectly healthy.
 
 Enrolment with the authorities this project runs is closed: the relay has to
-present a bearer token (`GOTHAM_ENROLL_TOKEN`, or `--enroll-token`). An
+present a bearer token (`AMON_ENROLL_TOKEN` with the installers, or `--enroll-token`). An
 authority started with no token list accepts any enrolment — that is a
 deployment choice, not a property of the code.
 

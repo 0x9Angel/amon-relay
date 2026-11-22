@@ -1,6 +1,11 @@
 #Requires -RunAsAdministrator
 $ErrorActionPreference = "Stop"
 
+foreach ($AmonName in @("OPERATOR", "TIER", "ENROLL_TOKEN", "PORT", "COUNTRY", "AUTHORITY_URL", "EXTRA_AUTHORITY_URLS", "AUTHORITY_SET", "ADVERTISE_IP", "ADVERTISE_ADDR", "RENDEZVOUS", "QUORUM_NEEDED")) {
+    $AmonValue = [Environment]::GetEnvironmentVariable("AMON_$AmonName")
+    if ($AmonValue) { [Environment]::SetEnvironmentVariable("GOTHAM_$AmonName", $AmonValue) }
+}
+
 $Repo    = "0x9Angel/amon-relay"
 $Token   = $env:GOTHAM_ENROLL_TOKEN
 $AuthUrl = if ($env:GOTHAM_AUTHORITY_URL) { $env:GOTHAM_AUTHORITY_URL } else { "http://144.24.205.188:8443" }
@@ -13,11 +18,11 @@ $ExtraAuthUrls = if ($env:GOTHAM_EXTRA_AUTHORITY_URLS) {
 }
 $Operator = $env:GOTHAM_OPERATOR
 
-if (@("entry", "mix", "exit") -notcontains $Tier) { throw "GOTHAM_TIER must be entry|mix|exit (got '$Tier')" }
+if (@("entry", "mix", "exit") -notcontains $Tier) { throw "AMON_TIER must be entry|mix|exit (got '$Tier')" }
 
 if (-not $Operator) {
     throw @"
-GOTHAM_OPERATOR is required and was not set.
+AMON_OPERATOR is required and was not set.
 
 Clients refuse to build a path through two relays unless they can prove the
 relays belong to DIFFERENT operators, and a relay with no operator label counts
@@ -25,7 +30,7 @@ as unproven. An unlabelled relay would run, report itself healthy, and never
 carry a single packet.
 
 Re-run with a public nickname, e.g.:
-  `$env:GOTHAM_OPERATOR='your-name'
+  `$env:AMON_OPERATOR='your-name'
   irm https://raw.githubusercontent.com/$Repo/main/infra/scripts/install-relay.ps1 | iex
 
 Use the SAME value on every relay you run, so the network can tell your machines
@@ -33,10 +38,10 @@ apart from everyone else's.
 "@
 }
 if ($Operator -notmatch '^[A-Za-z0-9._-]{1,32}$') {
-    throw "GOTHAM_OPERATOR must be 1 to 32 characters from A-Z a-z 0-9 . _ - (got '$Operator')"
+    throw "AMON_OPERATOR must be 1 to 32 characters from A-Z a-z 0-9 . _ - (got '$Operator')"
 }
 if ($Port -notmatch '^[0-9]{1,5}$' -or [int]$Port -lt 1 -or [int]$Port -gt 65535) {
-    throw "GOTHAM_PORT must be a number from 1 to 65535 (got '$Port')"
+    throw "AMON_PORT must be a number from 1 to 65535 (got '$Port')"
 }
 
 $Dir = Join-Path $env:ProgramData "Gotham"
@@ -91,7 +96,7 @@ if ($Mode -eq "rendezvous") {
     try   { $DirDoc = Invoke-RestMethod -Uri "$AuthUrl/directory" -TimeoutSec 10 } catch { $DirDoc = $null }
     $rp = if ($DirDoc) { $DirDoc.doc.relays | Where-Object { $_.rendezvous_capable } | Select-Object -First 1 } else { $null }
     if (-not $rp) {
-        throw "No rendezvous point available from $AuthUrl. An operator must run a public relay with --rendezvous-capable, or set `$env:GOTHAM_ADVERTISE_IP='<reachable.ip>' if you can port-forward UDP $Port."
+        throw "No rendezvous point available from $AuthUrl. An operator must run a public relay with --rendezvous-capable, or set `$env:AMON_ADVERTISE_IP='<reachable.ip>' if you can port-forward UDP $Port."
     }
     Write-Host "    Rendezvous relay: $($rp.addr)"
     $binArgs = @(
@@ -104,7 +109,7 @@ if ($Mode -eq "rendezvous") {
     $AdvMsg = "via rendezvous $($rp.addr) (CGNAT/B3)"
 } else {
     if (-not $AdvIp) {
-        throw "Could not detect a public IP (api.ipify.org unreachable). Re-run with `$env:GOTHAM_ADVERTISE_IP='<your.public.ip>', or `$env:GOTHAM_RENDEZVOUS='on' to use a rendezvous point."
+        throw "Could not detect a public IP (api.ipify.org unreachable). Re-run with `$env:AMON_ADVERTISE_IP='<your.public.ip>', or `$env:AMON_RENDEZVOUS='on' to use a rendezvous point."
     }
     Write-Host "    Directly reachable - advertising $($AdvIp):$Port/udp."
     $binArgs = @(
@@ -119,7 +124,7 @@ if ($Mode -eq "rendezvous") {
 
 if ($Token) {
     if ($Token -notmatch '^[A-Za-z0-9._~-]{1,256}$') {
-        throw "GOTHAM_ENROLL_TOKEN contains unexpected characters"
+        throw "AMON_ENROLL_TOKEN contains unexpected characters"
     }
     $binArgs += @("--enroll-token", $Token)
 }
@@ -199,7 +204,7 @@ if ($Mode -eq "rendezvous") {
     Write-Host "   * VPS / cloud:  open UDP $Port in your provider's firewall / security group."
     Write-Host "   * Home box:     forward UDP $Port on your router to this machine's LAN IP."
     Write-Host "   * Behind CGNAT / 4G-5G tethering / shared connection: re-run with"
-    Write-Host "                   `$env:GOTHAM_RENDEZVOUS='on' to enrol via a rendezvous point."
+    Write-Host "                   `$env:AMON_RENDEZVOUS='on' to enrol via a rendezvous point."
 }
 Write-Host ""
 Write-Host " Re-check enrollment at any time (a relay can drop out later):" -ForegroundColor Cyan

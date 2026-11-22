@@ -97,7 +97,7 @@ exists.
 
 ## What you must provide
 
-`GOTHAM_OPERATOR` is **required**. It is a public nickname that says who runs
+`AMON_OPERATOR` is **required**. It is a public nickname that says who runs
 this relay. The installer refuses to continue without it.
 
 This is not bureaucracy. Path selection fails closed on operator diversity: two
@@ -112,10 +112,12 @@ one for every relay you run. Do not use someone else's.
 ## Install
 
 ```sh
-GOTHAM_OPERATOR=<your public nickname> \
-GOTHAM_TIER=<entry|mix|exit> \
+AMON_OPERATOR=<your public nickname> \
+AMON_TIER=<entry|mix|exit> \
 sudo -E ./infra/scripts/install-relay.sh
 ```
+
+Before 2.5.0 these variables were named `GOTHAM_*`; the former names still work.
 
 The installer enrolls with all three directory authorities. This is required:
 clients admit a relay only once **two of three** authorities have vouched for
