@@ -60,7 +60,7 @@ echo "[1/7] Installing dependencies..."
 if command -v apt-get &>/dev/null; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -qq -y --no-install-recommends curl ca-certificates ufw libcap2-bin
+    apt-get install -qq -y --no-install-recommends curl ca-certificates libcap2-bin
 elif command -v pacman &>/dev/null; then
     pacman -Sy --needed --noconfirm curl ca-certificates libcap >/dev/null
 elif command -v dnf &>/dev/null; then
@@ -165,9 +165,10 @@ else
 fi
 if [[ "$MODE" == "direct" ]]; then
     if command -v ufw &>/dev/null; then
-        ufw allow 22/tcp comment 'SSH' >/dev/null 2>&1 || true
         ufw allow "$PORT"/udp comment 'Gotham QUIC relay' >/dev/null 2>&1 || true
-        yes | ufw enable >/dev/null 2>&1 || true
+        if ! grep -q '^Status: active' <<<"$(ufw status 2>/dev/null)"; then
+            echo "    ufw is installed but off: it now has a rule for UDP $PORT, and it stays off."
+        fi
     elif command -v firewall-cmd &>/dev/null; then
         firewall-cmd --permanent --add-port="$PORT"/udp >/dev/null 2>&1 || true
         firewall-cmd --reload >/dev/null 2>&1 || true

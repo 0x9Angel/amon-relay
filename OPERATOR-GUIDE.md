@@ -119,6 +119,16 @@ sudo -E ./infra/scripts/install-relay.sh
 
 Before 2.5.0 these variables were named `GOTHAM_*`; the former names still work.
 
+The installer opens the relay's UDP port in `ufw` or `firewalld` when one of
+them is there. It never turns a firewall on, so your other services stay
+reachable.
+
+Copies of `install-relay.sh` from before 22 December 2026 also turned `ufw` on,
+after installing it on Debian and Ubuntu, with only SSH (port 22) and the
+relay's port open. That cuts off everything else the machine serves. If you used
+one, check `sudo ufw status`, then open what you need, for example
+`sudo ufw allow 443/tcp`, or turn it off with `sudo ufw disable`.
+
 The installer enrolls with all three directory authorities. This is required:
 clients admit a relay only once **two of three** authorities have vouched for
 it. A relay enrolled with one authority looks perfectly healthy to you and is
