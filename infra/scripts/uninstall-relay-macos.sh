@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Gotham-Commercial
+# Copyright (C) 2026 0x9Angel.
+
 set -euo pipefail
 
 KEEP_KEYS="${GOTHAM_KEEP_KEYS:-0}"
@@ -16,6 +19,7 @@ rm -f "$PLIST"
 
 echo "[2/3] Removing the binary..."
 rm -f "$BIN"
+rm -rf /usr/local/share/doc/gotham-relay
 
 if [[ "$KEEP_KEYS" == "1" ]]; then
     echo "[3/3] Keeping identity key (GOTHAM_KEEP_KEYS=1): $KEYFILE"

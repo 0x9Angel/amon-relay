@@ -8,11 +8,11 @@ use crypto_gotham::header::{derive_hop_subkeys, unwrap_header, Header, HEADER_LE
 use crypto_gotham::Error as GothamError;
 use rand::{CryptoRng, RngCore};
 use tracing::{debug, trace, warn};
-use x25519_dalek::{x25519, StaticSecret};
-use zeroize::ZeroizeOnDrop;
+use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroize;
 
 use crate::delay::PoissonScheduler;
-use crate::rate_limit::RateLimiter;
+use crate::rate_limit::{PerSourceLimiter, RateLimiter};
 use crate::replay::{ReplayCache, ReplayCheck};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -46,36 +46,54 @@ impl ProcessOutcome {
     }
 }
 
-#[derive(ZeroizeOnDrop)]
+pub const PER_SOURCE_MAX_PPS: f64 = 200.0;
+
+pub const PER_SOURCE_MAX_TRACKED: usize = 4096;
+
 pub struct Relay {
-    #[zeroize(skip)]
     replay_cache: ReplayCache,
-    #[zeroize(skip)]
     scheduler: PoissonScheduler,
-    #[zeroize(skip)]
-    rate_limiter: RateLimiter,
-    #[zeroize(skip)]
+    unattributed: RateLimiter,
+    daily: RateLimiter,
+    sources: PerSourceLimiter,
     accept_header_v2: bool,
-    #[zeroize(skip)]
     v2_accepted: u64,
-    #[zeroize(skip)]
     replay_path: Option<std::path::PathBuf>,
-    identity_sk: [u8; 32],
+    identity: Box<StaticSecret>,
+    identity_public: [u8; 32],
 }
 
 impl Relay {
     #[must_use]
     pub fn new(
-        identity_sk: [u8; 32],
+        mut identity_sk: [u8; 32],
         replay_max_size: usize,
         replay_ttl: Duration,
         mean_delay_micros: u64,
     ) -> Self {
+        let relay =
+            Self::with_identity(&identity_sk, replay_max_size, replay_ttl, mean_delay_micros);
+        identity_sk.zeroize();
+        relay
+    }
+
+    #[must_use]
+    pub fn with_identity(
+        identity_sk: &[u8; 32],
+        replay_max_size: usize,
+        replay_ttl: Duration,
+        mean_delay_micros: u64,
+    ) -> Self {
+        let identity = Box::new(StaticSecret::from(*identity_sk));
+        let identity_public = PublicKey::from(&*identity).to_bytes();
         Self {
-            identity_sk,
+            identity,
+            identity_public,
             replay_cache: ReplayCache::new(replay_max_size, replay_ttl),
             scheduler: PoissonScheduler::new(mean_delay_micros),
-            rate_limiter: RateLimiter::unlimited(),
+            unattributed: RateLimiter::unlimited(),
+            daily: RateLimiter::unlimited(),
+            sources: PerSourceLimiter::new(PER_SOURCE_MAX_PPS, 0, PER_SOURCE_MAX_TRACKED),
             accept_header_v2: true,
             v2_accepted: 0,
             replay_path: None,
@@ -120,8 +138,19 @@ impl Relay {
 
     #[must_use]
     pub fn with_rate_limit(mut self, max_pps: f64, max_bytes_per_day: u64) -> Self {
-        self.rate_limiter = RateLimiter::new(max_pps, max_bytes_per_day);
+        self.unattributed = RateLimiter::new(max_pps, 0);
+        self.daily = RateLimiter::new(0.0, max_bytes_per_day);
+        self.sources = PerSourceLimiter::new(PER_SOURCE_MAX_PPS, 0, PER_SOURCE_MAX_TRACKED)
+            .with_total(max_pps);
         self
+    }
+
+    fn admit(&mut self, source: Option<std::net::IpAddr>, len: usize) -> bool {
+        let paced = match source {
+            Some(ip) => self.sources.check(ip, len),
+            None => self.unattributed.check(len),
+        };
+        paced.is_allowed() && self.daily.check(len).is_allowed()
     }
 
     #[must_use]
@@ -136,7 +165,16 @@ impl Relay {
 
     #[must_use]
     pub fn identity_public_key(&self) -> [u8; 32] {
-        x25519_dalek::PublicKey::from(&StaticSecret::from(self.identity_sk)).to_bytes()
+        self.identity_public
+    }
+
+    pub fn process_from<R: CryptoRng + RngCore>(
+        &mut self,
+        rng: &mut R,
+        packet_bytes: &[u8],
+        source: std::net::IpAddr,
+    ) -> ProcessOutcome {
+        self.process_admitted(rng, packet_bytes, Some(source))
     }
 
     pub fn process<R: CryptoRng + RngCore>(
@@ -144,11 +182,20 @@ impl Relay {
         rng: &mut R,
         packet_bytes: &[u8],
     ) -> ProcessOutcome {
+        self.process_admitted(rng, packet_bytes, None)
+    }
+
+    fn process_admitted<R: CryptoRng + RngCore>(
+        &mut self,
+        rng: &mut R,
+        packet_bytes: &[u8],
+        source: Option<std::net::IpAddr>,
+    ) -> ProcessOutcome {
         if packet_bytes.len() != crypto_gotham::PACKET_SIZE {
             return ProcessOutcome::Drop(DropReason::Malformed);
         }
 
-        if !self.rate_limiter.check(packet_bytes.len()).is_allowed() {
+        if !self.admit(source, packet_bytes.len()) {
             debug!("dropped: rate limited");
             return ProcessOutcome::Drop(DropReason::RateLimited);
         }
@@ -171,14 +218,14 @@ impl Relay {
             if self.v2_accepted == 1 || self.v2_accepted.is_multiple_of(10_000) {
                 warn!(
                     accepted = self.v2_accepted,
-                    "serving LEGACY v2 headers — the F-01 tagging channel is open for these \
+                    "serving LEGACY v2 headers — the v2 tagging channel is open for these \
                      packets. Pass --strict-header-v3 once the clients you serve have updated."
                 );
             }
         }
 
-        let shared = x25519(self.identity_sk, header.alpha);
-        let sub_keys = match derive_hop_subkeys(&shared) {
+        let shared = self.identity.diffie_hellman(&PublicKey::from(header.alpha));
+        let sub_keys = match derive_hop_subkeys(shared.as_bytes()) {
             Ok(s) => s,
             Err(_) => return ProcessOutcome::Drop(DropReason::Malformed),
         };
@@ -304,6 +351,30 @@ mod tests {
         (0..crypto_gotham::PACKET_SIZE - HEADER_LEN)
             .map(|i| (i % 256) as u8)
             .collect()
+    }
+
+    #[test]
+    fn a_relay_built_from_a_borrowed_key_is_the_one_built_from_a_moved_key() {
+        let sk = [0x2A; 32];
+        let expected = PublicKey::from(&StaticSecret::from(sk)).to_bytes();
+        let moved = Relay::new(sk, 1000, Duration::from_secs(60), 0);
+        let borrowed = Relay::with_identity(&sk, 1000, Duration::from_secs(60), 0);
+        assert_eq!(moved.identity_public_key(), expected);
+        assert_eq!(borrowed.identity_public_key(), expected);
+
+        let mut rng = rng();
+        let sks: Vec<[u8; 32]> = (0..3).map(|i| [i as u8 + 1; 32]).collect();
+        let (packet, _pks) = build_packet_for_relays(&mut rng, &sks);
+        let mut from_moved = Relay::new(sks[0], 1000, Duration::from_secs(60), 0);
+        let mut from_borrowed = Relay::with_identity(&sks[0], 1000, Duration::from_secs(60), 0);
+        let forwarded = |outcome: ProcessOutcome| match outcome {
+            ProcessOutcome::Forward { packet, .. } => packet,
+            _ => panic!("the first hop forwards"),
+        };
+        assert_eq!(
+            forwarded(from_moved.process(&mut rng.clone(), &packet)),
+            forwarded(from_borrowed.process(&mut rng.clone(), &packet))
+        );
     }
 
     #[test]
@@ -580,6 +651,55 @@ mod tests {
                 ProcessOutcome::Drop(DropReason::RateLimited)
             ));
         }
+    }
+
+    fn source(n: u8) -> std::net::IpAddr {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, n))
+    }
+
+    fn rate_limited(o: &ProcessOutcome) -> bool {
+        matches!(o, ProcessOutcome::Drop(DropReason::RateLimited))
+    }
+
+    #[test]
+    fn flooding_sources_cannot_starve_a_quiet_one() {
+        let mut rng = rng();
+        let sks: Vec<[u8; 32]> = (0..2).map(|i| [(i + 1) as u8; 32]).collect();
+        let (packet, _) = build_packet_for_relays(&mut rng, &sks);
+        let mut relay =
+            Relay::new(sks[0], 100_000, Duration::from_secs(60), 0).with_rate_limit(110.0, 0);
+        for flooder in 0..10 {
+            for _ in 0..400 {
+                let _ = relay.process_from(&mut rng, &packet, source(flooder));
+            }
+        }
+        let quiet: std::net::IpAddr = "198.51.100.4".parse().unwrap();
+        let shed = (0..5)
+            .filter(|_| rate_limited(&relay.process_from(&mut rng, &packet, quiet)))
+            .count();
+        assert_eq!(
+            shed, 0,
+            "ten sources flooding at their own cap must not take a quiet source's share"
+        );
+    }
+
+    #[test]
+    fn one_flooding_source_is_held_to_its_share_of_the_relay() {
+        let mut rng = rng();
+        let sks: Vec<[u8; 32]> = (0..2).map(|i| [(i + 1) as u8; 32]).collect();
+        let (packet, _) = build_packet_for_relays(&mut rng, &sks);
+        let mut relay =
+            Relay::new(sks[0], 100_000, Duration::from_secs(60), 0).with_rate_limit(1000.0, 0);
+        let started = std::time::Instant::now();
+        let passed = (0..2000)
+            .filter(|_| !rate_limited(&relay.process_from(&mut rng, &packet, source(1))))
+            .count();
+        let earned = PER_SOURCE_MAX_PPS * (1.0 + started.elapsed().as_secs_f64());
+        assert!(
+            passed as f64 <= earned + 1.0,
+            "one source is held to its own cap ({earned:.0} packets in this time), \
+             not to the whole relay: {passed}"
+        );
     }
 
     fn outcome_kind(o: &ProcessOutcome) -> &'static str {

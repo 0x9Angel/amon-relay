@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Gotham-Commercial
 // Copyright (C) 2026 0x9Angel.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use crypto_gotham::mailbox::{
-    Mailbox, MailboxRequest, MailboxResponse, MailboxWireError, MAX_MAILBOX_FRAME,
+    delivery_entry_len, Depositor, Mailbox, MailboxRequest, MailboxResponse, MailboxWireError,
+    DELIVERY_FRAMING_LEN, MAX_MAILBOX_FRAME,
 };
 use crypto_gotham::PACKET_SIZE;
 use crypto_gotham_directory::{AuthoritySet, Roster};
@@ -18,16 +19,28 @@ use snow::TransportState;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
+use crate::limits::{ConnectionTable, ServeLimits, Timeouts};
+use crate::pool::next_hops::NextHops;
 use crate::pool::ConnectionPool;
-use crate::process::{ProcessOutcome, Relay};
+use crate::process::{DropReason, ProcessOutcome, Relay};
+use crate::static_key::StaticKey;
 
-pub type DeliveryHandler = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
+pub type DeliveryHandler = Arc<dyn Fn(Option<IpAddr>, Vec<u8>) + Send + Sync>;
 
 pub fn make_unsealing_delivery_handler<F>(recipient_sk: [u8; 32], inner: F) -> DeliveryHandler
 where
     F: Fn([u8; 32], Vec<u8>) + Send + Sync + 'static,
 {
-    Arc::new(move |payload: Vec<u8>| {
+    make_unsealing_delivery_handler_from(recipient_sk, move |_hop, sender_pk, body| {
+        inner(sender_pk, body);
+    })
+}
+
+pub fn make_unsealing_delivery_handler_from<F>(recipient_sk: [u8; 32], inner: F) -> DeliveryHandler
+where
+    F: Fn(Option<IpAddr>, [u8; 32], Vec<u8>) + Send + Sync + 'static,
+{
+    Arc::new(move |hop: Option<IpAddr>, payload: Vec<u8>| {
         if payload.len() < 4 {
             debug!("framed payload shorter than length prefix");
             return;
@@ -44,7 +57,7 @@ where
         let envelope = &payload[4..4 + env_len];
 
         match crypto_gotham::sealed::unseal(&recipient_sk, envelope) {
-            Ok((sender_pk, body)) => inner(sender_pk, body),
+            Ok((sender_pk, body)) => inner(hop, sender_pk, body),
             Err(_) => {
                 debug!("sealed-sender unseal failed — dropping");
             }
@@ -56,7 +69,7 @@ pub fn make_mailbox_deposit_handler(
     host_sk: [u8; 32],
     mailbox: Arc<Mutex<Mailbox>>,
 ) -> DeliveryHandler {
-    make_unsealing_delivery_handler(host_sk, move |_sender_pk, body| {
+    make_unsealing_delivery_handler_from(host_sk, move |hop, _sender_pk, body| {
         if let Ok(MailboxRequest::Deposit {
             id,
             sealed,
@@ -66,7 +79,14 @@ pub fn make_mailbox_deposit_handler(
             let mailbox = Arc::clone(&mailbox);
             tokio::spawn(async move {
                 let now = now_unix();
-                if let Err(e) = mailbox.lock().await.deposit(id, sealed, now, ttl_secs) {
+                let deposited = mailbox.lock().await.deposit_from(
+                    Depositor::Mixnet(hop),
+                    id,
+                    sealed,
+                    now,
+                    ttl_secs,
+                );
+                if let Err(e) = deposited {
                     debug!(?e, "mixnet mailbox deposit refused");
                 }
             });
@@ -78,10 +98,32 @@ pub fn make_mailbox_service_handler(
     host_sk: [u8; 32],
     mailbox: Arc<Mutex<Mailbox>>,
 ) -> Result<DeliveryHandler, TransportError> {
-    let reply_endpoint = build_client_endpoint()?;
-    Ok(make_unsealing_delivery_handler(
+    make_mailbox_service_handler_with(host_sk, mailbox, false)
+}
+
+pub fn make_mailbox_service_handler_with(
+    host_sk: [u8; 32],
+    mailbox: Arc<Mutex<Mailbox>>,
+    refuse_unstamped_surb_fetch: bool,
+) -> Result<DeliveryHandler, TransportError> {
+    make_mailbox_service_handler_within(
         host_sk,
-        move |_sender_pk, body| match MailboxRequest::from_bytes(&body) {
+        mailbox,
+        refuse_unstamped_surb_fetch,
+        Arc::default(),
+    )
+}
+
+pub fn make_mailbox_service_handler_within(
+    host_sk: [u8; 32],
+    mailbox: Arc<Mutex<Mailbox>>,
+    refuse_unstamped_surb_fetch: bool,
+    next_hops: Arc<NextHops>,
+) -> Result<DeliveryHandler, TransportError> {
+    let reply_endpoint = build_client_endpoint()?;
+    Ok(make_unsealing_delivery_handler_from(
+        host_sk,
+        move |hop, _sender_pk, body| match MailboxRequest::from_bytes(&body) {
             Ok(MailboxRequest::Deposit {
                 id,
                 sealed,
@@ -90,7 +132,14 @@ pub fn make_mailbox_service_handler(
                 let mailbox = Arc::clone(&mailbox);
                 tokio::spawn(async move {
                     let now = now_unix();
-                    if let Err(e) = mailbox.lock().await.deposit(id, sealed, now, ttl_secs) {
+                    let deposited = mailbox.lock().await.deposit_from(
+                        Depositor::Mixnet(hop),
+                        id,
+                        sealed,
+                        now,
+                        ttl_secs,
+                    );
+                    if let Err(e) = deposited {
                         debug!(?e, "mixnet mailbox deposit refused");
                     }
                 });
@@ -114,32 +163,67 @@ pub fn make_mailbox_service_handler(
                     debug!("mixnet mailbox fetch: malformed surb");
                     return;
                 };
+                if !surb.can_carry_a_reply() {
+                    debug!("mixnet mailbox fetch: reply block cannot carry a reply — refused");
+                    return;
+                }
+                let stamp = surb.issued_minute();
+                if stamp.is_none() && refuse_unstamped_surb_fetch {
+                    debug!("mixnet mailbox fetch: reply block carries no issue stamp — refused");
+                    return;
+                }
+                let (reply_hop, _) = surb.first_hop();
+                let reply_hop = SocketAddr::V4(reply_hop);
+                if next_hops.check_reply(reply_hop, hop).is_err() {
+                    debug!("mixnet mailbox fetch: reply block names a refused next hop");
+                    return;
+                }
                 let mailbox = Arc::clone(&mailbox);
                 let endpoint = reply_endpoint.clone();
+                let next_hops = Arc::clone(&next_hops);
                 tokio::spawn(async move {
                     let now = now_unix();
-                    let (sealed, more) = {
+                    let (lease, sealed, more) = {
                         let mut mb = mailbox.lock().await;
-                        mb.fetch_batch(&id, now, SURB_FETCH_BUDGET)
+                        if let Some(issued_minute) = stamp {
+                            if let Err(refusal) =
+                                mb.admit_surb_fetch(&id, &binding, issued_minute, now)
+                            {
+                                debug!(?refusal, "mixnet mailbox fetch refused");
+                                return;
+                            }
+                        }
+                        mb.lease_batch(
+                            &id,
+                            now,
+                            SURB_REPLY_BUDGET,
+                            SURB_REPLY_HOLD_SECS,
+                            delivery_entry_len,
+                        )
                     };
-                    if sealed.is_empty() {
+                    let Some(lease) = lease else {
+                        return;
+                    };
+                    if next_hops.admit_dial(reply_hop, hop).is_err() {
+                        mailbox.lock().await.give_back(lease);
                         return;
                     }
-                    let resp = MailboxResponse::Delivery {
-                        sealed: sealed.clone(),
-                        more,
-                    };
+                    let resp = MailboxResponse::Delivery { sealed, more };
                     let ship = match resp.to_bytes() {
                         Ok(bytes) => {
                             crate::surb::ship_surb_reply(&endpoint, &host_sk, &surb, &bytes).await
                         }
                         Err(_) => Err(crate::surb::SurbError::ReplyTooLarge),
                     };
-                    if let Err(e) = ship {
-                        debug!(?e, "surb reply failed; re-depositing drained batch");
-                        let mut mb = mailbox.lock().await;
-                        for env in sealed {
-                            let _ = mb.deposit(id, env, now, 0);
+                    if ship.is_ok() {
+                        next_hops.handshaken(reply_hop, hop);
+                    }
+                    let mut mb = mailbox.lock().await;
+                    match ship {
+                        Ok(()) => mb.confirm(lease),
+                        Err(e) => {
+                            debug!(?e, "surb reply failed; the batch stays in the mailbox");
+                            mb.give_back(lease);
                         }
                     }
                 });
@@ -196,6 +280,57 @@ pub enum TransportError {
          (cloud security list / security group), not only on the host itself."
     )]
     Unreachable(std::time::Duration),
+    #[error("the peer stopped sending, or did not send it all in time")]
+    Stalled,
+    #[error("too many packets are already waiting for that peer")]
+    Busy,
+    #[error("the static key was wiped")]
+    KeyWiped,
+}
+
+const CLOSE_BUSY: u32 = 2;
+const CLOSE_IDLE: u32 = 3;
+
+const SERVER_STREAM_WINDOW: u32 = 256 * 1024;
+const SERVER_CONNECTION_WINDOW: u32 = 1024 * 1024;
+const SERVER_SEND_WINDOW: u64 = 2 * 1024 * 1024;
+const SEND_ONLY_STREAM_WINDOW: u32 = 64 * 1024;
+const SEND_ONLY_CONNECTION_WINDOW: u32 = 128 * 1024;
+const QUIC_IDLE_TIMEOUT_MS: u32 = 30_000;
+
+pub const FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+pub(crate) fn server_transport() -> quinn::TransportConfig {
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        .max_concurrent_bidi_streams(quinn::VarInt::from_u32(1))
+        .max_concurrent_uni_streams(quinn::VarInt::from_u32(0))
+        .stream_receive_window(quinn::VarInt::from_u32(SERVER_STREAM_WINDOW))
+        .receive_window(quinn::VarInt::from_u32(SERVER_CONNECTION_WINDOW))
+        .send_window(SERVER_SEND_WINDOW)
+        .max_idle_timeout(Some(quinn::VarInt::from_u32(QUIC_IDLE_TIMEOUT_MS).into()))
+        .datagram_receive_buffer_size(None);
+    transport
+}
+
+fn send_only_transport() -> quinn::TransportConfig {
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        .max_concurrent_bidi_streams(quinn::VarInt::from_u32(0))
+        .max_concurrent_uni_streams(quinn::VarInt::from_u32(0))
+        .stream_receive_window(quinn::VarInt::from_u32(SEND_ONLY_STREAM_WINDOW))
+        .receive_window(quinn::VarInt::from_u32(SEND_ONLY_CONNECTION_WINDOW))
+        .datagram_receive_buffer_size(None);
+    transport
+}
+
+async fn within<T>(
+    limit: std::time::Duration,
+    work: impl std::future::Future<Output = Result<T, TransportError>>,
+) -> Result<T, TransportError> {
+    tokio::time::timeout(limit, work)
+        .await
+        .map_err(|_| TransportError::Stalled)?
 }
 
 pub fn make_self_signed_cert(
@@ -256,6 +391,19 @@ impl ServerCertVerifier for SkipServerVerification {
 }
 
 pub fn build_server_endpoint(addr: SocketAddr) -> Result<Endpoint, TransportError> {
+    build_server_endpoint_with(addr, server_transport())
+}
+
+pub(crate) fn build_server_endpoint_with(
+    addr: SocketAddr,
+    transport: quinn::TransportConfig,
+) -> Result<Endpoint, TransportError> {
+    Ok(Endpoint::server(server_config(transport)?, addr)?)
+}
+
+pub(crate) fn server_config(
+    transport: quinn::TransportConfig,
+) -> Result<ServerConfig, TransportError> {
     let (cert, key) = make_self_signed_cert()?;
     let mut server_crypto = rustls::ServerConfig::builder()
         .with_no_client_auth()
@@ -269,12 +417,15 @@ pub fn build_server_endpoint(addr: SocketAddr) -> Result<Endpoint, TransportErro
     ];
     let quic_server_config =
         QuicServerConfig::try_from(server_crypto).map_err(|_| TransportError::BadHandshake)?;
-    let server_config = ServerConfig::with_crypto(Arc::new(quic_server_config));
-    let endpoint = Endpoint::server(server_config, addr)?;
-    Ok(endpoint)
+    let mut server_config = ServerConfig::with_crypto(Arc::new(quic_server_config));
+    server_config.transport_config(Arc::new(transport));
+    Ok(server_config)
 }
 
-fn build_client_endpoint_alpn(alpn: &[u8]) -> Result<Endpoint, TransportError> {
+fn client_config(
+    alpn: &[u8],
+    transport: Option<quinn::TransportConfig>,
+) -> Result<ClientConfig, TransportError> {
     let mut client_crypto = rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(SkipServerVerification))
@@ -282,28 +433,38 @@ fn build_client_endpoint_alpn(alpn: &[u8]) -> Result<Endpoint, TransportError> {
     client_crypto.alpn_protocols = vec![alpn.to_vec()];
     let quic_client_config =
         QuicClientConfig::try_from(client_crypto).map_err(|_| TransportError::BadHandshake)?;
-    let client_config = ClientConfig::new(Arc::new(quic_client_config));
+    let mut client_config = ClientConfig::new(Arc::new(quic_client_config));
+    if let Some(transport) = transport {
+        client_config.transport_config(Arc::new(transport));
+    }
+    Ok(client_config)
+}
 
+pub(crate) fn mixnet_client_config() -> Result<ClientConfig, TransportError> {
+    client_config(MIXNET_ALPN, Some(send_only_transport()))
+}
+
+fn client_endpoint(config: ClientConfig) -> Result<Endpoint, TransportError> {
     let mut endpoint = Endpoint::client("0.0.0.0:0".parse().map_err(|_| {
         TransportError::Io(std::io::Error::new(
             std::io::ErrorKind::AddrNotAvailable,
             "bad client bind addr",
         ))
     })?)?;
-    endpoint.set_default_client_config(client_config);
+    endpoint.set_default_client_config(config);
     Ok(endpoint)
 }
 
 pub fn build_client_endpoint() -> Result<Endpoint, TransportError> {
-    build_client_endpoint_alpn(MIXNET_ALPN)
+    client_endpoint(mixnet_client_config()?)
 }
 
 pub fn build_mailbox_client_endpoint() -> Result<Endpoint, TransportError> {
-    build_client_endpoint_alpn(MAILBOX_ALPN)
+    client_endpoint(client_config(MAILBOX_ALPN, None)?)
 }
 
 pub fn build_gossip_client_endpoint() -> Result<Endpoint, TransportError> {
-    build_client_endpoint_alpn(GOSSIP_ALPN)
+    client_endpoint(client_config(GOSSIP_ALPN, None)?)
 }
 
 pub fn build_rendezvous_client_endpoint() -> Result<Endpoint, TransportError> {
@@ -363,6 +524,13 @@ async fn read_handshake_msg(
     Ok(len)
 }
 
+fn noise_builder<'a>(pattern: &str) -> Result<snow::Builder<'a>, TransportError> {
+    Ok(snow::Builder::with_resolver(
+        pattern.parse()?,
+        Box::new(crate::static_key::ZeroizingResolver),
+    ))
+}
+
 pub async fn noise_responder_handshake(
     static_sk: &[u8; 32],
     send: &mut SendStream,
@@ -378,8 +546,7 @@ pub async fn noise_responder_handshake_bound(
     send: &mut SendStream,
     recv: &mut RecvStream,
 ) -> Result<(TransportState, Vec<u8>), TransportError> {
-    let params = NOISE_PARAMS.parse()?;
-    let mut hs = snow::Builder::new(params)
+    let mut hs = noise_builder(NOISE_PARAMS)?
         .local_private_key(static_sk)
         .build_responder()?;
 
@@ -420,8 +587,7 @@ pub async fn noise_initiator_handshake_bound(
     send: &mut SendStream,
     recv: &mut RecvStream,
 ) -> Result<(TransportState, Vec<u8>), TransportError> {
-    let params = NOISE_PARAMS.parse()?;
-    let mut hs = snow::Builder::new(params)
+    let mut hs = noise_builder(NOISE_PARAMS)?
         .local_private_key(initiator_sk)
         .remote_public_key(server_static_pk)
         .build_initiator()?;
@@ -449,8 +615,7 @@ pub async fn noise_ik_responder_handshake(
     send: &mut SendStream,
     recv: &mut RecvStream,
 ) -> Result<(TransportState, [u8; 32]), TransportError> {
-    let params = NOISE_IK_PARAMS.parse()?;
-    let mut hs = snow::Builder::new(params)
+    let mut hs = noise_builder(NOISE_IK_PARAMS)?
         .local_private_key(static_sk)
         .build_responder()?;
 
@@ -480,8 +645,7 @@ pub async fn noise_ik_initiator_handshake(
     send: &mut SendStream,
     recv: &mut RecvStream,
 ) -> Result<TransportState, TransportError> {
-    let params = NOISE_IK_PARAMS.parse()?;
-    let mut hs = snow::Builder::new(params)
+    let mut hs = noise_builder(NOISE_IK_PARAMS)?
         .local_private_key(initiator_sk)
         .remote_public_key(responder_static_pk)
         .build_initiator()?;
@@ -499,32 +663,89 @@ pub async fn noise_ik_initiator_handshake(
     Ok(transport)
 }
 
+pub type QuerierKeys = Arc<std::sync::RwLock<Vec<[u8; 32]>>>;
+
+pub const MAX_QUERIER_KEYS: usize = 16;
+
+pub fn querier_keys(pinned: Option<[u8; 32]>) -> QuerierKeys {
+    Arc::new(std::sync::RwLock::new(pinned.into_iter().collect()))
+}
+
+pub fn add_querier_key(keys: &QuerierKeys, pk: [u8; 32]) {
+    let mut held = keys
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if held.contains(&pk) {
+        return;
+    }
+    if held.len() >= MAX_QUERIER_KEYS {
+        held.remove(0);
+    }
+    held.push(pk);
+}
+
+fn querier_known(keys: &QuerierKeys, pk: &[u8; 32]) -> bool {
+    keys.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(pk)
+}
+
+fn no_querier_known(keys: &QuerierKeys) -> bool {
+    keys.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_empty()
+}
+
 pub async fn serve_rendezvous_query(
     conn: quinn::Connection,
-    static_sk: [u8; 32],
-    authority_pop_pk: Option<[u8; 32]>,
+    static_sk: StaticKey,
+    queriers: Option<QuerierKeys>,
     table: crate::rendezvous::RendezvousTable,
 ) -> Result<(), TransportError> {
-    let Some(expected) = authority_pop_pk else {
+    serve_rendezvous_query_within(conn, static_sk, queriers, table, Timeouts::default()).await
+}
+
+pub async fn serve_rendezvous_query_within(
+    conn: quinn::Connection,
+    static_sk: StaticKey,
+    queriers: Option<QuerierKeys>,
+    table: crate::rendezvous::RendezvousTable,
+    timeouts: Timeouts,
+) -> Result<(), TransportError> {
+    let Some(queriers) = queriers.filter(|keys| !no_querier_known(keys)) else {
         return Err(TransportError::BadHandshake);
     };
-    let (mut send, mut recv) = conn.accept_bi().await?;
-    let (mut noise, querier_pk) =
-        noise_ik_responder_handshake(&static_sk, &mut send, &mut recv).await?;
-    if querier_pk != expected {
+    let (mut send, mut recv, mut noise, querier_pk) = within(timeouts.handshake, async {
+        let (mut send, mut recv) = conn.accept_bi().await?;
+        let (noise, querier_pk) = {
+            let sk = static_sk.get().ok_or(TransportError::KeyWiped)?;
+            noise_ik_responder_handshake(&sk, &mut send, &mut recv).await?
+        };
+        Ok((send, recv, noise, querier_pk))
+    })
+    .await?;
+    if !querier_known(&queriers, &querier_pk) {
         return Err(TransportError::BadHandshake);
     }
     let mut buf = Vec::new();
-    let n = read_one_noise_msg(&mut noise, &mut recv, &mut buf).await?;
+    let bounds = ReadBounds {
+        idle: timeouts.idle,
+        deadline: tokio::time::Instant::now() + timeouts.request,
+    };
+    let n = read_one_noise_msg_within(&mut noise, &mut recv, &mut buf, Some(bounds)).await?;
     if n != 32 {
         return Err(TransportError::BadHandshake);
     }
     let mut pk = [0u8; 32];
     pk.copy_from_slice(&buf[..32]);
     let hosted = table.get(&pk).await.is_some();
-    write_one_noise_msg(&mut noise, &mut send, &[u8::from(hosted)]).await?;
+    within(
+        timeouts.write,
+        write_one_noise_msg(&mut noise, &mut send, &[u8::from(hosted)]),
+    )
+    .await?;
     send.finish().ok();
-    let _ = send.stopped().await;
+    let _ = tokio::time::timeout(timeouts.write, send.stopped()).await;
     Ok(())
 }
 
@@ -536,7 +757,7 @@ pub async fn probe_rendezvous_hosting(
     timeout: std::time::Duration,
 ) -> Result<bool, TransportError> {
     let fut = async {
-        let endpoint = build_client_endpoint_alpn(RENDEZVOUS_QUERY_ALPN)?;
+        let endpoint = client_endpoint(client_config(RENDEZVOUS_QUERY_ALPN, None)?)?;
         let conn = endpoint.connect(r_addr, "gotham-relay.local")?.await?;
         let (mut send, mut recv) = conn.open_bi().await?;
         let mut noise =
@@ -609,7 +830,7 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-async fn write_one_noise_msg(
+pub(crate) async fn write_one_noise_msg(
     transport: &mut TransportState,
     send: &mut SendStream,
     msg: &[u8],
@@ -622,19 +843,58 @@ async fn write_one_noise_msg(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ReadBounds {
+    pub idle: std::time::Duration,
+    pub deadline: tokio::time::Instant,
+}
+
+async fn read_exact_within(
+    recv: &mut RecvStream,
+    buf: &mut [u8],
+    bounds: Option<ReadBounds>,
+) -> Result<(), TransportError> {
+    let Some(bounds) = bounds else {
+        recv.read_exact(buf).await?;
+        return Ok(());
+    };
+    let mut filled = 0;
+    while filled < buf.len() {
+        let until = bounds
+            .deadline
+            .min(tokio::time::Instant::now() + bounds.idle);
+        match tokio::time::timeout_at(until, recv.read(&mut buf[filled..])).await {
+            Err(_) => return Err(TransportError::Stalled),
+            Ok(Ok(Some(n))) if n > 0 => filled += n,
+            Ok(Ok(_)) => return Err(quinn::ReadExactError::FinishedEarly(filled).into()),
+            Ok(Err(e)) => return Err(quinn::ReadExactError::ReadError(e).into()),
+        }
+    }
+    Ok(())
+}
+
 async fn read_one_noise_msg(
     transport: &mut TransportState,
     recv: &mut RecvStream,
     out: &mut Vec<u8>,
 ) -> Result<usize, TransportError> {
+    read_one_noise_msg_within(transport, recv, out, None).await
+}
+
+async fn read_one_noise_msg_within(
+    transport: &mut TransportState,
+    recv: &mut RecvStream,
+    out: &mut Vec<u8>,
+    bounds: Option<ReadBounds>,
+) -> Result<usize, TransportError> {
     let mut len_bytes = [0u8; 2];
-    recv.read_exact(&mut len_bytes).await?;
+    read_exact_within(recv, &mut len_bytes, bounds).await?;
     let clen = u16::from_be_bytes(len_bytes) as usize;
     if !((NOISE_TAG_LEN + 1)..=NOISE_CHUNK + NOISE_TAG_LEN).contains(&clen) {
         return Err(TransportError::BadHandshake);
     }
     let mut cbuf = vec![0u8; clen];
-    recv.read_exact(&mut cbuf).await?;
+    read_exact_within(recv, &mut cbuf, bounds).await?;
     let start = out.len();
     out.resize(start + clen, 0);
     let n = transport.read_message(&cbuf, &mut out[start..])?;
@@ -658,6 +918,23 @@ pub async fn write_noise_blob(
     Ok(())
 }
 
+pub async fn write_noise_blob_within(
+    transport: &mut TransportState,
+    send: &mut SendStream,
+    blob: &[u8],
+    per_piece: std::time::Duration,
+) -> Result<(), TransportError> {
+    if blob.len() > MAX_MAILBOX_FRAME {
+        return Err(TransportError::BadHandshake);
+    }
+    let header = (blob.len() as u32).to_be_bytes();
+    within(per_piece, write_one_noise_msg(transport, send, &header)).await?;
+    for chunk in blob.chunks(NOISE_CHUNK) {
+        within(per_piece, write_one_noise_msg(transport, send, chunk)).await?;
+    }
+    Ok(())
+}
+
 pub async fn read_noise_blob(
     transport: &mut TransportState,
     recv: &mut RecvStream,
@@ -670,8 +947,26 @@ pub async fn read_noise_blob_capped(
     recv: &mut RecvStream,
     max_frame: usize,
 ) -> Result<Vec<u8>, TransportError> {
+    read_blob_within(transport, recv, max_frame, None).await
+}
+
+pub async fn read_noise_blob_bounded(
+    transport: &mut TransportState,
+    recv: &mut RecvStream,
+    max_frame: usize,
+    bounds: ReadBounds,
+) -> Result<Vec<u8>, TransportError> {
+    read_blob_within(transport, recv, max_frame, Some(bounds)).await
+}
+
+async fn read_blob_within(
+    transport: &mut TransportState,
+    recv: &mut RecvStream,
+    max_frame: usize,
+    bounds: Option<ReadBounds>,
+) -> Result<Vec<u8>, TransportError> {
     let mut header = Vec::with_capacity(4);
-    read_one_noise_msg(transport, recv, &mut header).await?;
+    read_one_noise_msg_within(transport, recv, &mut header, bounds).await?;
     if header.len() != 4 {
         return Err(TransportError::BadHandshake);
     }
@@ -682,7 +977,7 @@ pub async fn read_noise_blob_capped(
     let mut out = Vec::with_capacity(total.min(1 << 20));
     while out.len() < total {
         let before = out.len();
-        read_one_noise_msg(transport, recv, &mut out).await?;
+        read_one_noise_msg_within(transport, recv, &mut out, bounds).await?;
         if out.len() <= before || out.len() > total {
             return Err(TransportError::BadHandshake);
         }
@@ -692,7 +987,9 @@ pub async fn read_noise_blob_capped(
 
 const MAILBOX_FETCH_BUDGET: usize = 1024 * 1024;
 
-const SURB_FETCH_BUDGET: usize = crate::client::MAX_PAYLOAD_SIZE - 256;
+const SURB_REPLY_BUDGET: usize = crate::client::MAX_PAYLOAD_SIZE - 4 - DELIVERY_FRAMING_LEN;
+
+const SURB_REPLY_HOLD_SECS: u64 = 2 * FORWARD_TIMEOUT.as_secs() + 20;
 
 const MAX_MAILBOX_REQUESTS_PER_CONN: usize = 512;
 
@@ -708,22 +1005,39 @@ pub fn allow_unauthenticated_mailbox_fetch() -> bool {
     ALLOW_UNAUTH_MAILBOX_FETCH.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-pub async fn serve_mailbox_connection(
+pub async fn serve_mailbox_connection_within(
     conn: quinn::Connection,
-    static_sk: [u8; 32],
+    static_sk: StaticKey,
     mailbox: Arc<Mutex<Mailbox>>,
     allow_unauthenticated_fetch: bool,
+    timeouts: Timeouts,
 ) -> Result<(), TransportError> {
-    let (mut send, mut recv) = conn.accept_bi().await?;
-    let (mut noise, binding) =
-        noise_responder_handshake_bound(&static_sk, &mut send, &mut recv).await?;
+    let depositor = Depositor::Direct(conn.remote_address().ip());
+    let request_cap = mailbox.lock().await.policy().max_request_frame();
+    let (mut send, mut recv, mut noise, binding) = within(timeouts.handshake, async {
+        let (mut send, mut recv) = conn.accept_bi().await?;
+        let (noise, binding) = {
+            let sk = static_sk.get().ok_or(TransportError::KeyWiped)?;
+            noise_responder_handshake_bound(&sk, &mut send, &mut recv).await?
+        };
+        Ok((send, recv, noise, binding))
+    })
+    .await?;
     debug!("noise handshake completed for mailbox conn");
 
     let mut served = 0usize;
     loop {
-        let blob = match read_noise_blob(&mut noise, &mut recv).await {
+        let bounds = ReadBounds {
+            idle: timeouts.idle,
+            deadline: tokio::time::Instant::now() + timeouts.request,
+        };
+        let blob = match read_noise_blob_bounded(&mut noise, &mut recv, request_cap, bounds).await {
             Ok(b) => b,
             Err(TransportError::Read(_)) | Err(TransportError::Io(_)) => break,
+            Err(TransportError::Stalled) => {
+                conn.close(CLOSE_IDLE.into(), b"idle");
+                break;
+            }
             Err(e) => return Err(e),
         };
         served += 1;
@@ -735,7 +1049,9 @@ pub async fn serve_mailbox_connection(
             let bytes = MailboxResponse::Error(MailboxWireError::RateLimited)
                 .to_bytes()
                 .map_err(|_| TransportError::BadHandshake)?;
-            write_noise_blob(&mut noise, &mut send, &bytes).await.ok();
+            write_noise_blob_within(&mut noise, &mut send, &bytes, timeouts.write)
+                .await
+                .ok();
             break;
         }
         let resp = match MailboxRequest::from_bytes(&blob) {
@@ -746,13 +1062,19 @@ pub async fn serve_mailbox_connection(
             }) => {
                 let now = now_unix();
                 let mut mb = mailbox.lock().await;
-                match mb.deposit(id, sealed, now, ttl_secs) {
+                match mb.deposit_from(depositor, id, sealed, now, ttl_secs) {
                     Ok(()) => MailboxResponse::Ack,
                     Err(e) => MailboxResponse::Error(e.into()),
                 }
             }
             Ok(MailboxRequest::Fetch { id, auth }) => match auth {
-                Some(a) if a.verify(&x25519_dalek::x25519(static_sk, a.pk), &binding, &id) => {
+                Some(a)
+                    if static_sk.get().is_some_and(|sk| {
+                        let secret = x25519_dalek::StaticSecret::from(*sk);
+                        let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(a.pk));
+                        a.verify(shared.as_bytes(), &binding, &id)
+                    }) =>
+                {
                     let now = now_unix();
                     let mut mb = mailbox.lock().await;
                     let (sealed, more) = mb.fetch_batch(&id, now, MAILBOX_FETCH_BUDGET);
@@ -785,27 +1107,44 @@ pub async fn serve_mailbox_connection(
             Err(_) => MailboxResponse::Error(MailboxWireError::Malformed),
         };
         let bytes = resp.to_bytes().map_err(|_| TransportError::BadHandshake)?;
-        write_noise_blob(&mut noise, &mut send, &bytes).await?;
+        write_noise_blob_within(&mut noise, &mut send, &bytes, timeouts.write).await?;
     }
     Ok(())
 }
 
-pub async fn serve_gossip_connection(
+pub async fn serve_gossip_connection_within(
     conn: quinn::Connection,
-    static_sk: [u8; 32],
+    static_sk: StaticKey,
     roster: Arc<Mutex<Roster>>,
     set: Arc<AuthoritySet>,
+    timeouts: Timeouts,
 ) -> Result<(), TransportError> {
-    let (mut send, mut recv) = conn.accept_bi().await?;
-    let mut noise = noise_responder_handshake(&static_sk, &mut send, &mut recv).await?;
+    let (mut send, mut recv, mut noise) = within(timeouts.handshake, async {
+        let (mut send, mut recv) = conn.accept_bi().await?;
+        let noise = {
+            let sk = static_sk.get().ok_or(TransportError::KeyWiped)?;
+            noise_responder_handshake(&sk, &mut send, &mut recv).await?
+        };
+        Ok((send, recv, noise))
+    })
+    .await?;
     debug!("noise handshake completed for gossip conn");
 
     loop {
-        let blob = match read_noise_blob_capped(&mut noise, &mut recv, MAX_GOSSIP_FRAME).await {
-            Ok(b) => b,
-            Err(TransportError::Read(_)) | Err(TransportError::Io(_)) => break,
-            Err(e) => return Err(e),
+        let bounds = ReadBounds {
+            idle: timeouts.idle,
+            deadline: tokio::time::Instant::now() + timeouts.request,
         };
+        let blob =
+            match read_noise_blob_bounded(&mut noise, &mut recv, MAX_GOSSIP_FRAME, bounds).await {
+                Ok(b) => b,
+                Err(TransportError::Read(_)) | Err(TransportError::Io(_)) => break,
+                Err(TransportError::Stalled) => {
+                    conn.close(CLOSE_IDLE.into(), b"idle");
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
         if let Ok(peer) = rmp_serde::from_slice::<Roster>(&blob) {
             let now = now_unix();
             let verified = Roster::verify_incoming(&peer, &set, now);
@@ -819,7 +1158,7 @@ pub async fn serve_gossip_connection(
         }
         let ours = { roster.lock().await.clone() };
         let bytes = rmp_serde::to_vec_named(&ours).map_err(|_| TransportError::BadHandshake)?;
-        write_noise_blob(&mut noise, &mut send, &bytes).await?;
+        write_noise_blob_within(&mut noise, &mut send, &bytes, timeouts.write).await?;
     }
     Ok(())
 }
@@ -832,103 +1171,165 @@ fn negotiated_alpn(conn: &quinn::Connection) -> Option<Vec<u8>> {
     hd.protocol
 }
 
-static PER_SOURCE_LIMITER: std::sync::OnceLock<Mutex<crate::rate_limit::PerSourceLimiter>> =
-    std::sync::OnceLock::new();
-
-const PER_SOURCE_MAX_PPS: f64 = 200.0;
-const PER_SOURCE_MAX_TRACKED: usize = 4096;
-
-fn per_source_limiter() -> &'static Mutex<crate::rate_limit::PerSourceLimiter> {
-    PER_SOURCE_LIMITER.get_or_init(|| {
-        Mutex::new(crate::rate_limit::PerSourceLimiter::new(
-            PER_SOURCE_MAX_PPS,
-            0,
-            PER_SOURCE_MAX_TRACKED,
-        ))
-    })
-}
-
 pub async fn serve_connection(
     conn: quinn::Connection,
-    static_sk: [u8; 32],
+    static_sk: StaticKey,
     relay: Arc<Mutex<Relay>>,
     pool: Arc<ConnectionPool>,
     delivery: Option<DeliveryHandler>,
 ) -> Result<(), TransportError> {
+    serve_connection_within(conn, static_sk, relay, pool, delivery, Timeouts::default()).await
+}
+
+pub async fn serve_connection_within(
+    conn: quinn::Connection,
+    static_sk: StaticKey,
+    relay: Arc<Mutex<Relay>>,
+    pool: Arc<ConnectionPool>,
+    delivery: Option<DeliveryHandler>,
+    timeouts: Timeouts,
+) -> Result<(), TransportError> {
     let src_ip = conn.remote_address().ip();
-    let (mut send, mut recv) = conn.accept_bi().await?;
-    let mut noise = noise_responder_handshake(&static_sk, &mut send, &mut recv).await?;
+    let (_send, mut recv, mut noise) = within(timeouts.handshake, async {
+        let (mut send, mut recv) = conn.accept_bi().await?;
+        let noise = {
+            let sk = static_sk.get().ok_or(TransportError::KeyWiped)?;
+            noise_responder_handshake(&sk, &mut send, &mut recv).await?
+        };
+        Ok((send, recv, noise))
+    })
+    .await?;
     debug!("noise handshake completed for inbound conn");
 
+    let mut useful_until = tokio::time::Instant::now() + timeouts.idle;
     loop {
-        let packet = match read_noise_frame(&mut noise, &mut recv).await {
-            Ok(p) => p,
-            Err(TransportError::Read(_)) | Err(TransportError::Io(_)) => break,
-            Err(e) => return Err(e),
-        };
-
-        if !per_source_limiter()
-            .lock()
-            .await
-            .check(src_ip, packet.len())
-            .is_allowed()
-        {
-            debug!(%src_ip, "dropped: per-source rate limited");
-            continue;
-        }
+        let packet =
+            match tokio::time::timeout_at(useful_until, read_noise_frame(&mut noise, &mut recv))
+                .await
+            {
+                Err(_) => {
+                    debug!("no usable frame in time — closing the connection");
+                    conn.close(CLOSE_IDLE.into(), b"idle");
+                    break;
+                }
+                Ok(Ok(p)) => p,
+                Ok(Err(TransportError::Read(_))) | Ok(Err(TransportError::Io(_))) => break,
+                Ok(Err(e)) => return Err(e),
+            };
 
         let outcome = {
             let mut r = relay.lock().await;
             let mut rng = rand::thread_rng();
-            r.process(&mut rng, &packet)
+            r.process_from(&mut rng, &packet, src_ip)
         };
-
-        match outcome {
-            ProcessOutcome::Drop(reason) => {
-                debug!(?reason, "dropped");
-            }
-            ProcessOutcome::DeliverLocal { delay, payload } => {
-                let delivery = delivery.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(delay).await;
-                    debug!(payload_len = payload.len(), "delivered locally");
-                    if let Some(handler) = &delivery {
-                        handler(payload.into_vec());
-                    }
-                });
-            }
-            ProcessOutcome::Forward {
-                next_addr,
-                next_node_id,
-                delay,
-                via_rendezvous,
-                packet,
-            } => {
-                debug!("forward outcome");
-                let pool = Arc::clone(&pool);
-                tokio::spawn(async move {
-                    tokio::time::sleep(delay).await;
-                    if via_rendezvous {
-                        match pool.rendezvous().push(&next_node_id, &packet).await {
-                            Ok(true) => debug!("forward via rendezvous ok"),
-                            Ok(false) => debug!("rendezvous forward dropped: no live tunnel"),
-                            Err(e) => warn!(error = ?e, "rendezvous push failed"),
-                        }
-                    } else {
-                        match pool
-                            .send(std::net::SocketAddr::V4(next_addr), next_node_id, &packet)
-                            .await
-                        {
-                            Ok(()) => debug!("forward via pool ok"),
-                            Err(e) => warn!(error = ?e, "forward via pool failed"),
-                        }
-                    }
-                });
-            }
+        if !matches!(
+            outcome,
+            ProcessOutcome::Drop(DropReason::BadMac | DropReason::Malformed)
+        ) {
+            useful_until = tokio::time::Instant::now() + timeouts.idle;
         }
+        dispatch_outcome(outcome, Some(src_ip), &pool, &delivery);
     }
 
     Ok(())
+}
+
+fn dispatch_outcome(
+    outcome: ProcessOutcome,
+    source: Option<std::net::IpAddr>,
+    pool: &Arc<ConnectionPool>,
+    delivery: &Option<DeliveryHandler>,
+) {
+    match outcome {
+        ProcessOutcome::Drop(reason) => {
+            debug!(?reason, "dropped");
+        }
+        ProcessOutcome::DeliverLocal { delay, payload } => {
+            let Some(slot) = pool.reserve_slot(source) else {
+                debug!("dropped: too many packets already waiting");
+                return;
+            };
+            let delivery = delivery.clone();
+            tokio::spawn(async move {
+                let _slot = slot;
+                tokio::time::sleep(delay).await;
+                debug!(payload_len = payload.len(), "delivered locally");
+                if let Some(handler) = &delivery {
+                    handler(source, payload.into_vec());
+                }
+            });
+        }
+        ProcessOutcome::Forward {
+            next_addr,
+            next_node_id,
+            delay,
+            via_rendezvous,
+            packet,
+        } => {
+            if !via_rendezvous
+                && pool
+                    .next_hops()
+                    .check(std::net::SocketAddr::V4(next_addr), source)
+                    .is_err()
+            {
+                debug!("dropped: next hop refused");
+                return;
+            }
+            let Some(slot) = pool.reserve_slot(source) else {
+                debug!("dropped: too many packets already waiting");
+                return;
+            };
+            debug!("forward outcome");
+            let pool = Arc::clone(pool);
+            tokio::spawn(async move {
+                let _slot = slot;
+                tokio::time::sleep(delay).await;
+                if via_rendezvous {
+                    match pool.rendezvous().push(&next_node_id, &packet).await {
+                        Ok(true) => debug!("forward via rendezvous ok"),
+                        Ok(false) => debug!("rendezvous forward dropped: no live tunnel"),
+                        Err(e) => warn!(error = ?e, "rendezvous push failed"),
+                    }
+                } else {
+                    match pool
+                        .send_from(
+                            std::net::SocketAddr::V4(next_addr),
+                            next_node_id,
+                            &packet,
+                            source,
+                        )
+                        .await
+                    {
+                        Ok(()) => debug!("forward via pool ok"),
+                        Err(e) => warn!(error = ?e, "forward via pool failed"),
+                    }
+                }
+            });
+        }
+    }
+}
+
+pub async fn forward_packet_within(
+    endpoint: &Endpoint,
+    addr: SocketAddr,
+    peer_pk: &[u8; 32],
+    my_sk: &[u8; 32],
+    packet: &[u8],
+    limit: std::time::Duration,
+) -> Result<(), TransportError> {
+    within(limit, async {
+        let conn = endpoint
+            .connect(addr, "gotham-relay.local")
+            .map_err(TransportError::Connect)?
+            .await?;
+        let (mut send, mut recv) = conn.open_bi().await?;
+        let mut noise = noise_initiator_handshake(my_sk, peer_pk, &mut send, &mut recv).await?;
+        write_noise_frame(&mut noise, &mut send, packet).await?;
+        send.finish().ok();
+        let _ = send.stopped().await;
+        Ok(())
+    })
+    .await
 }
 
 pub async fn forward_packet(
@@ -938,16 +1339,7 @@ pub async fn forward_packet(
     my_sk: &[u8; 32],
     packet: &[u8],
 ) -> Result<(), TransportError> {
-    let conn = endpoint
-        .connect(addr, "gotham-relay.local")
-        .map_err(TransportError::Connect)?
-        .await?;
-    let (mut send, mut recv) = conn.open_bi().await?;
-    let mut noise = noise_initiator_handshake(my_sk, peer_pk, &mut send, &mut recv).await?;
-    write_noise_frame(&mut noise, &mut send, packet).await?;
-    send.finish().ok();
-    let _ = send.stopped().await;
-    Ok(())
+    forward_packet_within(endpoint, addr, peer_pk, my_sk, packet, FORWARD_TIMEOUT).await
 }
 
 fn spawn_replay_persistence(relay: Arc<Mutex<Relay>>) {
@@ -978,23 +1370,32 @@ fn spawn_replay_persistence(relay: Arc<Mutex<Relay>>) {
 pub async fn run_rendezvous_relay(
     r_addr: SocketAddr,
     r_pk: [u8; 32],
-    my_sk: [u8; 32],
+    my_sk: StaticKey,
     relay: Relay,
     delivery: Option<DeliveryHandler>,
 ) -> Result<(), TransportError> {
-    run_rendezvous_relay_shared(r_addr, r_pk, my_sk, Arc::new(Mutex::new(relay)), delivery).await
+    run_rendezvous_relay_shared(
+        r_addr,
+        r_pk,
+        my_sk,
+        Arc::new(Mutex::new(relay)),
+        delivery,
+        Arc::default(),
+    )
+    .await
 }
 
 pub async fn run_rendezvous_relay_shared(
     r_addr: SocketAddr,
     r_pk: [u8; 32],
-    my_sk: [u8; 32],
+    my_sk: StaticKey,
     relay: Arc<Mutex<Relay>>,
     delivery: Option<DeliveryHandler>,
+    next_hops: Arc<NextHops>,
 ) -> Result<(), TransportError> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client = build_client_endpoint()?;
-    let pool = Arc::new(ConnectionPool::new(client, my_sk));
+    let pool = Arc::new(ConnectionPool::new(client, my_sk.clone()).with_next_hops(next_hops));
     spawn_replay_persistence(Arc::clone(&relay));
     let (tx, rx) = tokio::sync::mpsc::channel(crate::rendezvous::RENDEZVOUS_INBOUND_QUEUE);
     info!(r = %r_addr, "starting as a CGNAT (rendezvous-hosted) relay — inbound via R only");
@@ -1017,43 +1418,13 @@ pub async fn run_rendezvous_inbound(
             let mut rng = rand::thread_rng();
             r.process(&mut rng, &packet)
         };
-        match outcome {
-            ProcessOutcome::Drop(reason) => debug!(?reason, "rendezvous-inbound dropped"),
-            ProcessOutcome::DeliverLocal { delay, payload } => {
-                let delivery = delivery.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(delay).await;
-                    if let Some(handler) = &delivery {
-                        handler(payload.into_vec());
-                    }
-                });
-            }
-            ProcessOutcome::Forward {
-                next_addr,
-                next_node_id,
-                delay,
-                via_rendezvous,
-                packet,
-            } => {
-                let pool = Arc::clone(&pool);
-                tokio::spawn(async move {
-                    tokio::time::sleep(delay).await;
-                    if via_rendezvous {
-                        let _ = pool.rendezvous().push(&next_node_id, &packet).await;
-                    } else {
-                        let _ = pool
-                            .send(std::net::SocketAddr::V4(next_addr), next_node_id, &packet)
-                            .await;
-                    }
-                });
-            }
-        }
+        dispatch_outcome(outcome, None, &pool, &delivery);
     }
 }
 
 pub async fn run_relay_listener(
     listen_addr: SocketAddr,
-    static_sk: [u8; 32],
+    static_sk: StaticKey,
     relay: Relay,
     delivery: Option<DeliveryHandler>,
 ) -> Result<(), TransportError> {
@@ -1062,7 +1433,7 @@ pub async fn run_relay_listener(
 
 pub async fn run_relay_listener_with_mailbox(
     listen_addr: SocketAddr,
-    static_sk: [u8; 32],
+    static_sk: StaticKey,
     relay: Relay,
     delivery: Option<DeliveryHandler>,
     mailbox: Option<Arc<Mutex<Mailbox>>>,
@@ -1073,12 +1444,12 @@ pub async fn run_relay_listener_with_mailbox(
 
 pub async fn run_relay_listener_with_services(
     listen_addr: SocketAddr,
-    static_sk: [u8; 32],
+    static_sk: StaticKey,
     relay: Relay,
     delivery: Option<DeliveryHandler>,
     mailbox: Option<Arc<Mutex<Mailbox>>>,
     gossip: Option<GossipService>,
-    authority_pop_pk: Option<[u8; 32]>,
+    rendezvous_queriers: Option<QuerierKeys>,
 ) -> Result<(), TransportError> {
     run_relay_listener_with_services_shared(
         listen_addr,
@@ -1087,37 +1458,51 @@ pub async fn run_relay_listener_with_services(
         delivery,
         mailbox,
         gossip,
-        authority_pop_pk,
+        rendezvous_queriers,
     )
     .await
 }
 
 pub async fn run_relay_listener_with_services_shared(
     listen_addr: SocketAddr,
-    static_sk: [u8; 32],
+    static_sk: StaticKey,
     relay: Arc<Mutex<Relay>>,
     delivery: Option<DeliveryHandler>,
     mailbox: Option<Arc<Mutex<Mailbox>>>,
     gossip: Option<GossipService>,
-    authority_pop_pk: Option<[u8; 32]>,
+    rendezvous_queriers: Option<QuerierKeys>,
 ) -> Result<(), TransportError> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let server = build_server_endpoint(listen_addr)?;
-    serve_endpoint_with_services_shared(
-        server,
+    run_relay_listener_with_limits(
+        listen_addr,
         static_sk,
         relay,
-        delivery,
-        mailbox,
-        gossip,
-        authority_pop_pk,
+        RelayServices {
+            delivery,
+            mailbox,
+            gossip,
+            rendezvous_queriers,
+            next_hops: Arc::default(),
+        },
+        ServeLimits::default(),
     )
     .await
 }
 
+pub async fn run_relay_listener_with_limits(
+    listen_addr: SocketAddr,
+    static_sk: StaticKey,
+    relay: Arc<Mutex<Relay>>,
+    services: RelayServices,
+    limits: ServeLimits,
+) -> Result<(), TransportError> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let server = build_server_endpoint(listen_addr)?;
+    serve_endpoint_with_limits(server, static_sk, relay, services, limits).await
+}
+
 pub async fn serve_endpoint(
     endpoint: Endpoint,
-    static_sk: [u8; 32],
+    static_sk: StaticKey,
     relay: Relay,
     delivery: Option<DeliveryHandler>,
 ) -> Result<(), TransportError> {
@@ -1126,7 +1511,7 @@ pub async fn serve_endpoint(
 
 pub async fn serve_endpoint_with_mailbox(
     endpoint: Endpoint,
-    static_sk: [u8; 32],
+    static_sk: StaticKey,
     relay: Relay,
     delivery: Option<DeliveryHandler>,
     mailbox: Option<Arc<Mutex<Mailbox>>>,
@@ -1140,14 +1525,174 @@ pub struct GossipService {
     pub authority_set: Arc<AuthoritySet>,
 }
 
+#[derive(Clone, Default)]
+pub struct RelayServices {
+    pub delivery: Option<DeliveryHandler>,
+    pub mailbox: Option<Arc<Mutex<Mailbox>>>,
+    pub gossip: Option<GossipService>,
+    pub rendezvous_queriers: Option<QuerierKeys>,
+    pub next_hops: Arc<NextHops>,
+}
+
+pub async fn serve_endpoint_with_limits(
+    endpoint: Endpoint,
+    static_sk: StaticKey,
+    relay: Arc<Mutex<Relay>>,
+    services: RelayServices,
+    limits: ServeLimits,
+) -> Result<(), TransportError> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = build_client_endpoint()?;
+    spawn_replay_persistence(Arc::clone(&relay));
+    let pool = Arc::new(
+        ConnectionPool::new(client, static_sk.clone())
+            .with_next_hops(Arc::clone(&services.next_hops)),
+    );
+    let bound = endpoint.local_addr().ok();
+    if let Some(bound) = bound {
+        services.next_hops.add_own(bound);
+    }
+    info!(
+        ?bound,
+        mailbox = services.mailbox.is_some(),
+        gossip = services.gossip.is_some(),
+        "gotham-relay QUIC listener accepting (pooled forwards)"
+    );
+
+    let table = ConnectionTable::new(limits);
+    crate::limits::spawn_refusal_report(&table);
+    while let Some(incoming) = endpoint.accept().await {
+        let validated = incoming.remote_address_validated();
+        if !validated && table.pending_handshakes() >= limits.retry_above {
+            if incoming.may_retry() {
+                let _ = incoming.retry();
+            } else {
+                incoming.refuse();
+            }
+            continue;
+        }
+        let Some(handshake) = table.begin_handshake(incoming.remote_address().ip(), validated)
+        else {
+            debug!("too many handshakes in flight; refusing a new one");
+            incoming.refuse();
+            continue;
+        };
+        let table = Arc::clone(&table);
+        let relay = Arc::clone(&relay);
+        let pool = Arc::clone(&pool);
+        let sk = static_sk.clone();
+        let services = services.clone();
+        tokio::spawn(async move {
+            let connecting = match incoming.accept() {
+                Ok(connecting) => connecting,
+                Err(e) => {
+                    debug!(error = ?e, "incoming connection failed");
+                    return;
+                }
+            };
+            let conn = match tokio::time::timeout(limits.timeouts.handshake, connecting).await {
+                Ok(Ok(conn)) => conn,
+                Ok(Err(e)) => {
+                    debug!(error = ?e, "incoming connection failed");
+                    return;
+                }
+                Err(_) => {
+                    debug!("QUIC handshake did not complete in time");
+                    return;
+                }
+            };
+            drop(handshake);
+            let Some(_ticket) = table.admit(conn.remote_address().ip()) else {
+                debug!("connection cap reached for this source; closing");
+                conn.close(CLOSE_BUSY.into(), b"too many connections");
+                return;
+            };
+            serve_admitted(conn, sk, relay, pool, services, limits.timeouts).await;
+        });
+    }
+    Ok(())
+}
+
+async fn serve_admitted(
+    conn: quinn::Connection,
+    sk: StaticKey,
+    relay: Arc<Mutex<Relay>>,
+    pool: Arc<ConnectionPool>,
+    services: RelayServices,
+    timeouts: Timeouts,
+) {
+    let alpn = negotiated_alpn(&conn);
+    match alpn.as_deref() {
+        Some(a) if a == MAILBOX_ALPN => match services.mailbox {
+            Some(mb) => {
+                if let Err(e) = serve_mailbox_connection_within(
+                    conn,
+                    sk,
+                    mb,
+                    allow_unauthenticated_mailbox_fetch(),
+                    timeouts,
+                )
+                .await
+                {
+                    debug!(error = ?e, "mailbox connection ended");
+                }
+            }
+            None => conn.close(1u32.into(), b"no mailbox here"),
+        },
+        Some(a) if a == GOSSIP_ALPN => match services.gossip {
+            Some(g) => {
+                if let Err(e) =
+                    serve_gossip_connection_within(conn, sk, g.roster, g.authority_set, timeouts)
+                        .await
+                {
+                    debug!(error = ?e, "gossip connection ended");
+                }
+            }
+            None => conn.close(1u32.into(), b"no gossip here"),
+        },
+        Some(a) if a == RENDEZVOUS_ALPN => {
+            if let Err(e) = crate::rendezvous::serve_rendezvous_connection_within(
+                conn,
+                sk,
+                pool.rendezvous().clone(),
+                timeouts,
+            )
+            .await
+            {
+                debug!(error = ?e, "rendezvous connection ended");
+            }
+        }
+        Some(a) if a == RENDEZVOUS_QUERY_ALPN => {
+            if let Err(e) = serve_rendezvous_query_within(
+                conn,
+                sk,
+                services.rendezvous_queriers,
+                pool.rendezvous().clone(),
+                timeouts,
+            )
+            .await
+            {
+                debug!(error = ?e, "rendezvous query ended");
+            }
+        }
+        _ => {
+            if let Err(e) =
+                serve_connection_within(conn, sk, relay, pool, services.delivery, timeouts).await
+            {
+                debug!(error = ?e, "connection ended");
+            }
+        }
+    }
+}
+
 pub async fn serve_endpoint_with_services(
     endpoint: Endpoint,
-    static_sk: [u8; 32],
+    static_sk: StaticKey,
     relay: Relay,
     delivery: Option<DeliveryHandler>,
     mailbox: Option<Arc<Mutex<Mailbox>>>,
     gossip: Option<GossipService>,
-    authority_pop_pk: Option<[u8; 32]>,
+    rendezvous_queriers: Option<QuerierKeys>,
 ) -> Result<(), TransportError> {
     serve_endpoint_with_services_shared(
         endpoint,
@@ -1156,122 +1701,38 @@ pub async fn serve_endpoint_with_services(
         delivery,
         mailbox,
         gossip,
-        authority_pop_pk,
+        rendezvous_queriers,
     )
     .await
 }
 
 pub async fn serve_endpoint_with_services_shared(
     endpoint: Endpoint,
-    static_sk: [u8; 32],
+    static_sk: StaticKey,
     relay: Arc<Mutex<Relay>>,
     delivery: Option<DeliveryHandler>,
     mailbox: Option<Arc<Mutex<Mailbox>>>,
     gossip: Option<GossipService>,
-    authority_pop_pk: Option<[u8; 32]>,
+    rendezvous_queriers: Option<QuerierKeys>,
 ) -> Result<(), TransportError> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let client = build_client_endpoint()?;
-    spawn_replay_persistence(Arc::clone(&relay));
-    let pool = Arc::new(ConnectionPool::new(client, static_sk));
-    let bound = endpoint.local_addr().ok();
-    info!(
-        ?bound,
-        mailbox = mailbox.is_some(),
-        gossip = gossip.is_some(),
-        "gotham-relay QUIC listener accepting (pooled forwards)"
-    );
-
-    const MAX_INFLIGHT_CONNS: usize = 1024;
-    let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_CONNS));
-
-    while let Some(connecting) = endpoint.accept().await {
-        let permit = match Arc::clone(&conn_limit).try_acquire_owned() {
-            Ok(p) => p,
-            Err(_) => {
-                debug!("connection limit reached; shedding new inbound connection");
-                drop(connecting);
-                continue;
-            }
-        };
-        let relay = Arc::clone(&relay);
-        let pool = Arc::clone(&pool);
-        let sk = static_sk;
-        let delivery = delivery.clone();
-        let mailbox = mailbox.clone();
-        let gossip = gossip.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            match connecting.await {
-                Ok(conn) => {
-                    let alpn = negotiated_alpn(&conn);
-                    match alpn.as_deref() {
-                        Some(a) if a == MAILBOX_ALPN => match mailbox {
-                            Some(mb) => {
-                                if let Err(e) = serve_mailbox_connection(
-                                    conn,
-                                    sk,
-                                    mb,
-                                    allow_unauthenticated_mailbox_fetch(),
-                                )
-                                .await
-                                {
-                                    debug!(error = ?e, "mailbox connection ended");
-                                }
-                            }
-                            None => conn.close(1u32.into(), b"no mailbox here"),
-                        },
-                        Some(a) if a == GOSSIP_ALPN => match gossip {
-                            Some(g) => {
-                                if let Err(e) =
-                                    serve_gossip_connection(conn, sk, g.roster, g.authority_set)
-                                        .await
-                                {
-                                    debug!(error = ?e, "gossip connection ended");
-                                }
-                            }
-                            None => conn.close(1u32.into(), b"no gossip here"),
-                        },
-                        Some(a) if a == RENDEZVOUS_ALPN => {
-                            if let Err(e) = crate::rendezvous::serve_rendezvous_connection(
-                                conn,
-                                sk,
-                                pool.rendezvous().clone(),
-                            )
-                            .await
-                            {
-                                debug!(error = ?e, "rendezvous connection ended");
-                            }
-                        }
-                        Some(a) if a == RENDEZVOUS_QUERY_ALPN => {
-                            if let Err(e) = serve_rendezvous_query(
-                                conn,
-                                sk,
-                                authority_pop_pk,
-                                pool.rendezvous().clone(),
-                            )
-                            .await
-                            {
-                                debug!(error = ?e, "rendezvous query ended");
-                            }
-                        }
-                        _ => {
-                            if let Err(e) = serve_connection(conn, sk, relay, pool, delivery).await
-                            {
-                                debug!(error = ?e, "connection ended");
-                            }
-                        }
-                    }
-                }
-                Err(e) => debug!(error = ?e, "incoming connection failed"),
-            }
-        });
-    }
-    Ok(())
+    serve_endpoint_with_limits(
+        endpoint,
+        static_sk,
+        relay,
+        RelayServices {
+            delivery,
+            mailbox,
+            gossip,
+            rendezvous_queriers,
+            next_hops: Arc::default(),
+        },
+        ServeLimits::default(),
+    )
+    .await
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[tokio::test]
     async fn an_unreachable_relay_says_so_instead_of_blaming_the_handshake() {
         let addr: std::net::SocketAddr = "192.0.2.1:9102".parse().unwrap();
@@ -1369,14 +1830,16 @@ mod tests {
         let relay = Relay::new(sk, 1000, std::time::Duration::from_secs(60), 0);
         let relay = Arc::new(Mutex::new(relay));
 
-        let pool_for_handle = Arc::new(ConnectionPool::new(client, sk));
+        let pool_for_handle = Arc::new(ConnectionPool::new(client, crate::StaticKey::new(&sk)));
         let handle = tokio::spawn(async move {
             while let Some(connecting) = server.accept().await {
                 let relay = Arc::clone(&relay);
                 let pool = Arc::clone(&pool_for_handle);
                 tokio::spawn(async move {
                     if let Ok(conn) = connecting.await {
-                        let _ = serve_connection(conn, sk, relay, pool, None).await;
+                        let _ =
+                            serve_connection(conn, crate::StaticKey::new(&sk), relay, pool, None)
+                                .await;
                     }
                 });
             }
@@ -1457,7 +1920,13 @@ mod tests {
                 let table = serve_table.clone();
                 tokio::spawn(async move {
                     if let Ok(conn) = connecting.await {
-                        let _ = serve_rendezvous_query(conn, r_sk, Some(auth_pk), table).await;
+                        let _ = serve_rendezvous_query(
+                            conn,
+                            crate::StaticKey::new(&r_sk),
+                            Some(querier_keys(Some(auth_pk))),
+                            table,
+                        )
+                        .await;
                     }
                 });
             }
@@ -1490,11 +1959,135 @@ mod tests {
         handle.abort();
     }
 
+    #[tokio::test]
+    async fn every_authority_the_rendezvous_point_knows_gets_an_answer() {
+        init_crypto_provider();
+        let mut r = rng();
+        let mut key = || {
+            let mut sk = [0u8; 32];
+            r.fill_bytes(&mut sk);
+            (sk, PublicKey::from(&StaticSecret::from(sk)).to_bytes())
+        };
+        let (r_sk, r_pk) = key();
+        let (a1_sk, a1_pk) = key();
+        let (a2_sk, a2_pk) = key();
+        let (a3_sk, a3_pk) = key();
+        let (imp_sk, _) = key();
+        let (_, n_pk) = key();
+
+        let queriers = querier_keys(Some(a1_pk));
+        add_querier_key(&queriers, a2_pk);
+
+        let server = build_server_endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
+        let bound = server.local_addr().unwrap();
+        let serve_table = crate::rendezvous::RendezvousTable::new();
+        let served = queriers.clone();
+        let handle = tokio::spawn(async move {
+            while let Some(connecting) = server.accept().await {
+                let table = serve_table.clone();
+                let keys = served.clone();
+                tokio::spawn(async move {
+                    if let Ok(conn) = connecting.await {
+                        let _ = serve_rendezvous_query(
+                            conn,
+                            crate::StaticKey::new(&r_sk),
+                            Some(keys),
+                            table,
+                        )
+                        .await;
+                    }
+                });
+            }
+        });
+
+        let ask = |sk: [u8; 32]| async move {
+            probe_rendezvous_hosting(bound, &r_pk, &sk, &n_pk, std::time::Duration::from_secs(5))
+                .await
+        };
+        assert!(
+            ask(a1_sk).await.is_ok(),
+            "the first authority must get an answer"
+        );
+        assert!(
+            ask(a2_sk).await.is_ok(),
+            "the second authority must get an answer"
+        );
+        assert!(
+            ask(imp_sk).await.is_err(),
+            "an unknown querier must be refused"
+        );
+        assert!(
+            ask(a3_sk).await.is_err(),
+            "a third authority is refused until its key is learned"
+        );
+        add_querier_key(&queriers, a3_pk);
+        assert!(
+            ask(a3_sk).await.is_ok(),
+            "a key learned later is accepted without a restart"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_knows_no_authority_refuses_a_query_before_any_handshake() {
+        init_crypto_provider();
+        let server = build_server_endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
+        let bound = server.local_addr().unwrap();
+        let (served_tx, served_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Some(connecting) = server.accept().await {
+                if let Ok(conn) = connecting.await {
+                    let served = serve_rendezvous_query_within(
+                        conn,
+                        crate::StaticKey::new(&clamped(0x51)),
+                        Some(querier_keys(None)),
+                        crate::rendezvous::RendezvousTable::new(),
+                        patient_limits().timeouts,
+                    )
+                    .await;
+                    let _ = served_tx.send(served);
+                }
+            }
+        });
+        let client = chatty_client(RENDEZVOUS_QUERY_ALPN, keep_alive());
+        let _conn = client
+            .connect(bound, "gotham-relay.local")
+            .unwrap()
+            .await
+            .unwrap();
+        let served = tokio::time::timeout(std::time::Duration::from_secs(2), served_rx)
+            .await
+            .expect(
+                "with no authority key to match, the query is refused at once, not after the \
+                 handshake deadline",
+            )
+            .unwrap();
+        assert!(matches!(served, Err(TransportError::BadHandshake)));
+    }
+
+    #[test]
+    fn querier_keys_are_deduplicated_and_bounded() {
+        let keys = querier_keys(None);
+        add_querier_key(&keys, [1u8; 32]);
+        add_querier_key(&keys, [1u8; 32]);
+        assert_eq!(keys.read().unwrap().len(), 1);
+        for i in 0..(MAX_QUERIER_KEYS as u8 + 4) {
+            add_querier_key(&keys, [i.wrapping_add(2); 32]);
+        }
+        let held = keys.read().unwrap();
+        assert_eq!(held.len(), MAX_QUERIER_KEYS);
+        assert!(
+            !held.contains(&[1u8; 32]),
+            "the oldest key goes first once the bound is reached"
+        );
+    }
+
     async fn spawn_relay_with_delivery(
         sk: [u8; 32],
     ) -> (SocketAddrV4, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-        let handler: DeliveryHandler = Arc::new(move |payload: Vec<u8>| {
+        let handler: DeliveryHandler = Arc::new(move |_hop, payload: Vec<u8>| {
             let _ = tx.send(payload);
         });
         let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -1503,7 +2096,7 @@ mod tests {
         let client = build_client_endpoint().unwrap();
         let relay = Relay::new(sk, 1000, std::time::Duration::from_secs(60), 0);
         let relay = Arc::new(Mutex::new(relay));
-        let pool = Arc::new(ConnectionPool::new(client, sk));
+        let pool = Arc::new(ConnectionPool::new(client, crate::StaticKey::new(&sk)));
         tokio::spawn(async move {
             while let Some(connecting) = server.accept().await {
                 let relay = Arc::clone(&relay);
@@ -1511,7 +2104,14 @@ mod tests {
                 let handler = handler.clone();
                 tokio::spawn(async move {
                     if let Ok(conn) = connecting.await {
-                        let _ = serve_connection(conn, sk, relay, pool, Some(handler)).await;
+                        let _ = serve_connection(
+                            conn,
+                            crate::StaticKey::new(&sk),
+                            relay,
+                            pool,
+                            Some(handler),
+                        )
+                        .await;
                     }
                 });
             }
@@ -1698,5 +2298,531 @@ mod tests {
         drop(conn);
         drop(client);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_handle).await;
+    }
+
+    fn clamped(seed: u8) -> [u8; 32] {
+        let mut sk = [seed; 32];
+        sk[0] &= 248;
+        sk[31] &= 127;
+        sk[31] |= 64;
+        sk
+    }
+
+    fn quick_limits() -> crate::limits::ServeLimits {
+        crate::limits::ServeLimits {
+            max_connections: 64,
+            max_per_source: 3,
+            max_per_site: 12,
+            max_handshakes: 64,
+            max_handshakes_per_source: 16,
+            retry_above: 64,
+            report_every: std::time::Duration::from_secs(60),
+            timeouts: crate::limits::Timeouts {
+                handshake: std::time::Duration::from_millis(500),
+                idle: std::time::Duration::from_millis(500),
+                request: std::time::Duration::from_secs(2),
+                write: std::time::Duration::from_millis(500),
+            },
+        }
+    }
+
+    fn patient_limits() -> crate::limits::ServeLimits {
+        crate::limits::ServeLimits {
+            timeouts: crate::limits::Timeouts {
+                handshake: std::time::Duration::from_secs(20),
+                idle: std::time::Duration::from_secs(20),
+                request: std::time::Duration::from_secs(20),
+                write: std::time::Duration::from_secs(20),
+            },
+            ..quick_limits()
+        }
+    }
+
+    async fn spawn_limited_relay(
+        sk: [u8; 32],
+        limits: crate::limits::ServeLimits,
+        mailbox: Option<Arc<Mutex<Mailbox>>>,
+    ) -> SocketAddr {
+        init_crypto_provider();
+        let server = build_server_endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let relay = Arc::new(Mutex::new(Relay::new(
+            sk,
+            1000,
+            std::time::Duration::from_secs(60),
+            0,
+        )));
+        let services = RelayServices {
+            mailbox,
+            ..RelayServices::default()
+        };
+        tokio::spawn(serve_endpoint_with_limits(
+            server,
+            crate::StaticKey::new(&sk),
+            relay,
+            services,
+            limits,
+        ));
+        addr
+    }
+
+    pub(crate) fn chatty_client(alpn: &[u8], transport: quinn::TransportConfig) -> Endpoint {
+        init_crypto_provider();
+        let mut client_crypto = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(SkipServerVerification))
+            .with_no_client_auth();
+        client_crypto.alpn_protocols = vec![alpn.to_vec()];
+        let mut config =
+            ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_crypto).unwrap()));
+        config.transport_config(Arc::new(transport));
+        let mut endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(config);
+        endpoint
+    }
+
+    fn keep_alive() -> quinn::TransportConfig {
+        let mut transport = quinn::TransportConfig::default();
+        transport.keep_alive_interval(Some(std::time::Duration::from_millis(100)));
+        transport
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_connection_that_never_opens_a_stream_is_closed() {
+        let addr = spawn_limited_relay(clamped(0x41), quick_limits(), None).await;
+        let client = chatty_client(MIXNET_ALPN, keep_alive());
+        let conn = client
+            .connect(addr, "gotham-relay.local")
+            .unwrap()
+            .await
+            .unwrap();
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), conn.closed()).await;
+        assert!(
+            closed.is_ok(),
+            "a client that keeps the link alive and never opens a stream must not hold a slot"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_peer_that_falls_silent_after_the_handshake_is_dropped() {
+        let sk = clamped(0x42);
+        let addr = spawn_limited_relay(sk, quick_limits(), None).await;
+        let client = chatty_client(MIXNET_ALPN, keep_alive());
+        let conn = client
+            .connect(addr, "gotham-relay.local")
+            .unwrap()
+            .await
+            .unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let server_pk = PublicKey::from(&StaticSecret::from(sk)).to_bytes();
+        let _noise = noise_initiator_handshake(&clamped(0x43), &server_pk, &mut send, &mut recv)
+            .await
+            .unwrap();
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), conn.closed()).await;
+        assert!(
+            closed.is_ok(),
+            "a peer that sends no frame after the handshake must be let go"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_source_cannot_take_every_connection_slot() {
+        let addr = spawn_limited_relay(clamped(0x44), patient_limits(), None).await;
+        let client = chatty_client(MIXNET_ALPN, keep_alive());
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            held.push(
+                client
+                    .connect(addr, "gotham-relay.local")
+                    .unwrap()
+                    .await
+                    .unwrap(),
+            );
+        }
+        let fourth = client.connect(addr, "gotham-relay.local").unwrap().await;
+        let turned_away = match fourth {
+            Err(_) => true,
+            Ok(conn) => tokio::time::timeout(std::time::Duration::from_secs(3), conn.closed())
+                .await
+                .is_ok(),
+        };
+        assert!(
+            turned_away,
+            "a fourth connection from one address must be refused"
+        );
+        for conn in &held {
+            assert!(
+                conn.close_reason().is_none(),
+                "the connections already admitted are left alone"
+            );
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct LogSink(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogSink {
+        type Writer = LogSink;
+
+        fn make_writer(&'a self) -> LogSink {
+            self.clone()
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn connections_turned_away_for_a_cap_are_reported_in_aggregate_and_never_by_address() {
+        let sink = LogSink::default();
+        let _logs = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(sink.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish(),
+        );
+        let limits = crate::limits::ServeLimits {
+            report_every: std::time::Duration::from_millis(200),
+            ..patient_limits()
+        };
+        let addr = spawn_limited_relay(clamped(0x4d), limits, None).await;
+        let client = chatty_client(MIXNET_ALPN, keep_alive());
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            held.push(
+                client
+                    .connect(addr, "gotham-relay.local")
+                    .unwrap()
+                    .await
+                    .unwrap(),
+            );
+        }
+        for _ in 0..2 {
+            let turned_away = client.connect(addr, "gotham-relay.local").unwrap().await;
+            if let Ok(conn) = turned_away {
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(3), conn.closed()).await;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        let log = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            log.contains("WARN") && log.contains("over_source=2"),
+            "an operator is told that two connections were refused for the per-address cap, \
+             got: {log:?}"
+        );
+        assert!(
+            !log.contains("127.0.0.1"),
+            "and the relay does not write who they were: {log:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_relay_grants_one_stream_per_connection_and_no_other() {
+        let addr = spawn_limited_relay(clamped(0x45), patient_limits(), None).await;
+        let client = chatty_client(MIXNET_ALPN, keep_alive());
+        let conn = client
+            .connect(addr, "gotham-relay.local")
+            .unwrap()
+            .await
+            .unwrap();
+        let uni =
+            tokio::time::timeout(std::time::Duration::from_millis(700), conn.open_uni()).await;
+        assert!(
+            uni.is_err(),
+            "no unidirectional stream may be opened: the relay never reads one"
+        );
+        let _first = conn.open_bi().await.unwrap();
+        let second =
+            tokio::time::timeout(std::time::Duration::from_millis(700), conn.open_bi()).await;
+        assert!(
+            second.is_err(),
+            "a second bidirectional stream would only be buffered, never read"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_mailbox_request_larger_than_any_deposit_is_refused_unread() {
+        let sk = clamped(0x46);
+        let store = Arc::new(Mutex::new(Mailbox::with_defaults()));
+        let addr = spawn_limited_relay(sk, patient_limits(), Some(store)).await;
+        let client = chatty_client(MAILBOX_ALPN, keep_alive());
+        let conn = client
+            .connect(addr, "gotham-relay.local")
+            .unwrap()
+            .await
+            .unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let server_pk = PublicKey::from(&StaticSecret::from(sk)).to_bytes();
+        let (mut noise, _) =
+            noise_initiator_handshake_bound(&clamped(0x47), &server_pk, &mut send, &mut recv)
+                .await
+                .unwrap();
+        let announced = (1024u32 * 1024).to_be_bytes();
+        write_one_noise_msg(&mut noise, &mut send, &announced)
+            .await
+            .unwrap();
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(3), conn.closed()).await;
+        assert!(
+            closed.is_ok(),
+            "a deposit is at most a few dozen KiB; a megabyte request is refused before it is read"
+        );
+    }
+
+    pub(crate) async fn spawn_silent_peer(
+        sk: [u8; 32],
+        transport: Option<quinn::TransportConfig>,
+    ) -> SocketAddr {
+        init_crypto_provider();
+        let server = build_server_endpoint_with(
+            "127.0.0.1:0".parse().unwrap(),
+            transport.unwrap_or_else(server_transport),
+        )
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            let kept = Arc::new(std::sync::Mutex::new(Vec::new()));
+            while let Some(incoming) = server.accept().await {
+                let kept = Arc::clone(&kept);
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else { return };
+                    let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+                        return;
+                    };
+                    if noise_responder_handshake(&sk, &mut send, &mut recv)
+                        .await
+                        .is_ok()
+                    {
+                        kept.lock().unwrap().push((conn, send, recv));
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    fn shut_window() -> quinn::TransportConfig {
+        let mut shut = quinn::TransportConfig::default();
+        shut.stream_receive_window(quinn::VarInt::from_u32(1024));
+        shut
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn forwarding_to_a_peer_that_never_reads_gives_up() {
+        let sk = clamped(0x48);
+        let addr = spawn_silent_peer(sk, Some(shut_window())).await;
+        let pk = PublicKey::from(&StaticSecret::from(sk)).to_bytes();
+        let client = build_client_endpoint().unwrap();
+        let packet = vec![0u8; PACKET_SIZE];
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            forward_packet_within(
+                &client,
+                addr,
+                &pk,
+                &clamped(0x49),
+                &packet,
+                std::time::Duration::from_millis(500),
+            ),
+        )
+        .await;
+        assert!(
+            matches!(outcome, Ok(Err(_))),
+            "a forward to a hop that never reads must fail on its own, got {outcome:?}"
+        );
+    }
+
+    fn one_hop_packet(rng: &mut ChaCha20Rng, host_pk: [u8; 32], payload: &[u8]) -> Vec<u8> {
+        let (alphas, sub_keys) = derive_route_secrets(rng, &[host_pk]).unwrap();
+        let records = vec![RoutingRecord {
+            flag: flag::IS_LAST_HOP,
+            delay_micros: 1,
+            ..RoutingRecord::default()
+        }];
+        let mut trailer = [0u8; TRAILER_LEN];
+        rng.fill_bytes(&mut trailer);
+        let header =
+            wrap_header(rng, mode::BALANCED, &alphas, &sub_keys, &records, trailer).unwrap();
+        let mut packet = vec![0u8; PACKET_SIZE];
+        packet[..HEADER_LEN].copy_from_slice(&header.encode());
+        packet[HEADER_LEN..HEADER_LEN + payload.len()].copy_from_slice(payload);
+        for sub in sub_keys.iter().rev() {
+            crypto_gotham::lioness::encrypt(&sub.k_payload, &mut packet[HEADER_LEN..]);
+        }
+        packet
+    }
+
+    async fn spawn_mailbox_host(sk: [u8; 32], mailbox: Arc<Mutex<Mailbox>>) -> SocketAddr {
+        let server = build_server_endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
+        let bound = server.local_addr().unwrap();
+        let handler = make_mailbox_service_handler(sk, mailbox).unwrap();
+        let relay = Arc::new(Mutex::new(Relay::new(
+            sk,
+            1000,
+            std::time::Duration::from_secs(60),
+            0,
+        )));
+        let pool = Arc::new(ConnectionPool::new(
+            build_client_endpoint().unwrap(),
+            crate::StaticKey::new(&sk),
+        ));
+        tokio::spawn(async move {
+            while let Some(connecting) = server.accept().await {
+                let relay = Arc::clone(&relay);
+                let pool = Arc::clone(&pool);
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    if let Ok(conn) = connecting.await {
+                        let _ = serve_connection(
+                            conn,
+                            crate::StaticKey::new(&sk),
+                            relay,
+                            pool,
+                            Some(handler),
+                        )
+                        .await;
+                    }
+                });
+            }
+        });
+        bound
+    }
+
+    fn framed_deposit(
+        rng: &mut ChaCha20Rng,
+        host_pk: [u8; 32],
+        id: crypto_gotham::mailbox::MailboxId,
+    ) -> Vec<u8> {
+        let request = MailboxRequest::Deposit {
+            id,
+            sealed: vec![7u8; crypto_gotham::sealed::MIN_ENVELOPE_LEN],
+            ttl_secs: 3600,
+        }
+        .to_bytes()
+        .unwrap();
+        crate::client::GothamClient::seal_and_frame(rng, &host_pk, &[9u8; 32], &request).unwrap()
+    }
+
+    async fn total_once_settled(mailbox: &Arc<Mutex<Mailbox>>) -> usize {
+        let mut last = usize::MAX;
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let now = mailbox.lock().await.total();
+            if now == last {
+                return now;
+            }
+            last = now;
+        }
+        last
+    }
+
+    fn mailbox_with_a_share_of(entries: usize) -> Arc<Mutex<Mailbox>> {
+        Arc::new(Mutex::new(Mailbox::new(
+            crypto_gotham::mailbox::MailboxPolicy {
+                max_entries_per_source: entries,
+                ..crypto_gotham::mailbox::MailboxPolicy::default()
+            },
+        )))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_mixnet_deposit_is_charged_to_the_address_that_delivered_it() {
+        init_crypto_provider();
+        let mut rng = rng();
+        let host_sk = clamped(0x50);
+        let host_pk = PublicKey::from(&StaticSecret::from(host_sk)).to_bytes();
+        let mailbox = mailbox_with_a_share_of(2);
+        let host = spawn_mailbox_host(host_sk, Arc::clone(&mailbox)).await;
+
+        let flooder = build_client_endpoint().unwrap();
+        for n in 0..6u8 {
+            let framed = framed_deposit(&mut rng, host_pk, [n; 32]);
+            let packet = one_hop_packet(&mut rng, host_pk, &framed);
+            forward_packet(&flooder, host, &host_pk, &clamped(0x51), &packet)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            total_once_settled(&mailbox).await,
+            2,
+            "an address that delivers deposits holds the share of one sender"
+        );
+        assert_eq!(
+            mailbox.lock().await.deposit_from(
+                Depositor::Direct("127.0.0.1".parse().unwrap()),
+                [20; 32],
+                vec![1u8; crypto_gotham::sealed::MIN_ENVELOPE_LEN],
+                now_unix(),
+                3600,
+            ),
+            Err(crypto_gotham::mailbox::DepositError::QuotaExceeded),
+            "and depositing directly as well buys it no second share"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_hop_whose_share_is_full_of_junk_still_delivers_the_next_honest_deposit() {
+        init_crypto_provider();
+        let mut rng = rng();
+        let host_sk = clamped(0x50);
+        let host_pk = PublicKey::from(&StaticSecret::from(host_sk)).to_bytes();
+        let mailbox = mailbox_with_a_share_of(2);
+        let handler = make_mailbox_service_handler(host_sk, Arc::clone(&mailbox)).unwrap();
+
+        let hop: IpAddr = "203.0.113.9".parse().unwrap();
+        for n in 0..2u8 {
+            handler(Some(hop), framed_deposit(&mut rng, host_pk, [n; 32]));
+        }
+        assert_eq!(total_once_settled(&mailbox).await, 2);
+
+        handler(Some(hop), framed_deposit(&mut rng, host_pk, [77; 32]));
+        assert_eq!(total_once_settled(&mailbox).await, 2);
+        let mailbox = mailbox.lock().await;
+        assert_eq!(
+            mailbox.pending(&[77; 32], now_unix()),
+            1,
+            "a share filled with mail nobody fetches must not turn the hop's next sender away"
+        );
+        assert_eq!(mailbox.pending(&[0; 32], now_unix()), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mixnet_deposits_delivered_by_different_hops_do_not_share_a_bucket() {
+        init_crypto_provider();
+        let mut rng = rng();
+        let host_sk = clamped(0x50);
+        let host_pk = PublicKey::from(&StaticSecret::from(host_sk)).to_bytes();
+        let mailbox = mailbox_with_a_share_of(2);
+        let handler = make_mailbox_service_handler(host_sk, Arc::clone(&mailbox)).unwrap();
+
+        let flooder: IpAddr = "203.0.113.9".parse().unwrap();
+        for n in 0..6u8 {
+            handler(Some(flooder), framed_deposit(&mut rng, host_pk, [n; 32]));
+        }
+        assert_eq!(total_once_settled(&mailbox).await, 2);
+
+        let other: IpAddr = "198.51.100.4".parse().unwrap();
+        handler(Some(other), framed_deposit(&mut rng, host_pk, [40; 32]));
+        assert_eq!(
+            total_once_settled(&mailbox).await,
+            3,
+            "another hop's deposit is still accepted"
+        );
+
+        handler(None, framed_deposit(&mut rng, host_pk, [41; 32]));
+        assert_eq!(
+            total_once_settled(&mailbox).await,
+            4,
+            "so is one that came through a tunnel with no address"
+        );
     }
 }

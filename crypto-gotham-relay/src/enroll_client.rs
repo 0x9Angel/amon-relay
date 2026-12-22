@@ -23,6 +23,7 @@ pub struct EnrollConfig {
     pub mailbox: bool,
     pub relay_sk: [u8; 32],
     pub authority_pop_pk: Option<[u8; 32]>,
+    pub pop_key_sink: Option<crate::transport::QuerierKeys>,
 }
 
 fn now_unix() -> u64 {
@@ -147,59 +148,110 @@ pub async fn run_enrollment_loop(cfg: EnrollConfig) {
     let mut retry = FIRST_ENROLL_RETRY;
 
     loop {
-        let mut any_ok = false;
+        let round_started = tokio::time::Instant::now();
         let epoch = crypto_gotham::enroll::current_attest_epoch(now_unix());
         let base = base_enrollment(&cfg, seq, epoch);
+        let mut pending: Vec<usize> = (0..targets.len()).collect();
 
-        for t in &mut targets {
-            if t.pop_pk.is_none() {
-                t.pop_pk = fetch_authority_pop_pk(&client, &t.base_url).await;
-            }
-
-            let enrollment = match t.pop_pk {
-                Some(pk) => attach_pop_proof(base.clone(), &cfg, pk, seq),
-                None => {
-                    warn!(
-                        authority = %t.base_url,
-                        "enroll: no authority PoP key yet (pin --authority-pop-key or wait for /pop) — the authority requires a possession proof and will reject until then"
-                    );
-                    base.clone()
-                }
-            };
-
-            let mut req = client.post(&t.enroll_url).json(&enrollment);
-            if let Some(tok) = &cfg.token {
-                req = req.bearer_auth(tok);
-            }
-            match req.send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    info!(seq, authority = %t.base_url, "enrolled with directory authority");
-                    any_ok = true;
-                }
-                Ok(resp) => {
-                    let status = resp.status();
-                    let body = resp.text().await.unwrap_or_default();
-                    if !t.pinned && body.contains("possession proof") {
-                        warn!(authority = %t.base_url, "enroll: possession proof rejected; will re-fetch the auto-provisioned PoP key next tick");
-                        t.pop_pk = None;
-                    }
-                    warn!(%status, authority = %t.base_url, body = %body, "enroll rejected by authority (will retry)");
-                }
-                Err(e) => {
-                    warn!(error = %e, authority = %t.base_url, "enroll request failed (will retry)");
+        loop {
+            let mut busy = Vec::new();
+            for i in pending {
+                match enroll_once(&client, &cfg, &mut targets[i], &base, seq).await {
+                    Outcome::Enrolled => settled = true,
+                    Outcome::Busy => busy.push(i),
+                    Outcome::Refused => {}
                 }
             }
+            let wait = busy_retry_after(cfg.heartbeat);
+            if busy.is_empty() || !settled || round_started.elapsed() + wait >= cfg.heartbeat {
+                break;
+            }
+            info!(
+                authorities = busy.len(),
+                "enroll: an authority was busy (no liveness probe free, or rate limited); asking again before the next heartbeat"
+            );
+            tokio::time::sleep(wait).await;
+            pending = busy;
         }
 
         seq = seq.saturating_add(1);
-        if any_ok {
-            settled = true;
-        }
         if settled {
-            tokio::time::sleep(cfg.heartbeat).await;
+            tokio::time::sleep(cfg.heartbeat.saturating_sub(round_started.elapsed())).await;
         } else {
             tokio::time::sleep(retry).await;
             retry = (retry * 2).min(FIRST_ENROLL_RETRY_MAX);
+        }
+    }
+}
+
+enum Outcome {
+    Enrolled,
+    Busy,
+    Refused,
+}
+
+fn busy_retry_after(heartbeat: Duration) -> Duration {
+    use rand::Rng;
+    let base = (heartbeat / 10).clamp(Duration::from_secs(5), Duration::from_secs(30));
+    base + Duration::from_millis(rand::thread_rng().gen_range(0..5_000))
+}
+
+async fn enroll_once(
+    client: &reqwest::Client,
+    cfg: &EnrollConfig,
+    t: &mut AuthorityTarget,
+    base: &RelayEnrollment,
+    seq: u64,
+) -> Outcome {
+    if t.pop_pk.is_none() {
+        t.pop_pk = fetch_authority_pop_pk(client, &t.base_url).await;
+    }
+    if let (Some(pk), Some(sink)) = (t.pop_pk, cfg.pop_key_sink.as_ref()) {
+        crate::transport::add_querier_key(sink, pk);
+    }
+
+    let enrollment = match t.pop_pk {
+        Some(pk) => attach_pop_proof(base.clone(), cfg, pk, seq),
+        None => {
+            warn!(
+                authority = %t.base_url,
+                "enroll: no authority PoP key yet (pin --authority-pop-key or wait for /pop) — the authority requires a possession proof and will reject until then"
+            );
+            base.clone()
+        }
+    };
+
+    let mut req = client.post(&t.enroll_url).json(&enrollment);
+    if let Some(tok) = &cfg.token {
+        req = req.header(
+            reqwest::header::AUTHORIZATION,
+            enrollment.token_proof_header(tok),
+        );
+    }
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            info!(seq, authority = %t.base_url, "enrolled with directory authority");
+            Outcome::Enrolled
+        }
+        Ok(resp) => {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            if !t.pinned && body.contains("possession proof") {
+                warn!(authority = %t.base_url, "enroll: possession proof rejected; will re-fetch the auto-provisioned PoP key next tick");
+                t.pop_pk = None;
+            }
+            warn!(%status, authority = %t.base_url, body = %body, "enroll rejected by authority (will retry)");
+            if status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            {
+                Outcome::Busy
+            } else {
+                Outcome::Refused
+            }
+        }
+        Err(e) => {
+            warn!(error = %e, authority = %t.base_url, "enroll request failed (will retry)");
+            Outcome::Refused
         }
     }
 }
@@ -242,6 +294,7 @@ mod tests {
             mailbox: false,
             relay_sk: [9u8; 32],
             authority_pop_pk: None,
+            pop_key_sink: None,
         }
     }
 
@@ -261,6 +314,204 @@ mod tests {
         assert_eq!(e.seq, 42);
         assert_eq!(e.operator.as_deref(), Some("op"));
         assert!(e.pop_proof.is_none());
+    }
+
+    struct FakeAuthority {
+        url: String,
+        enrollments: std::sync::Arc<std::sync::Mutex<Vec<(tokio::time::Instant, String)>>>,
+    }
+
+    async fn read_request(sock: &mut tokio::net::TcpStream) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+            let len = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if buf.len() >= end + 4 + len {
+                break;
+            }
+        }
+        buf
+    }
+
+    async fn fake_authority(enroll_statuses: Vec<u16>) -> FakeAuthority {
+        fake_authority_serving_pop(enroll_statuses, None).await
+    }
+
+    async fn fake_authority_serving_pop(
+        enroll_statuses: Vec<u16>,
+        pop_pk: Option<[u8; 32]>,
+    ) -> FakeAuthority {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let enrollments = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&enrollments);
+        tokio::spawn(async move {
+            let mut statuses = enroll_statuses.into_iter();
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let raw = read_request(&mut sock).await;
+                let text = String::from_utf8_lossy(&raw).to_string();
+                let (status, body) = if text.starts_with("POST /enroll ") {
+                    seen.lock()
+                        .unwrap()
+                        .push((tokio::time::Instant::now(), text));
+                    (statuses.next().unwrap_or(200), "{}".to_string())
+                } else if let (true, Some(pk)) = (text.starts_with("GET /pop "), pop_pk) {
+                    (200, hex::encode(pk))
+                } else {
+                    (404, "{}".to_string())
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        FakeAuthority { url, enrollments }
+    }
+
+    fn expected_token_mac(token: &str, e: &RelayEnrollment) -> String {
+        let key = blake3::derive_key("gotham-enroll-token-mac-v1", token.as_bytes());
+        hex::encode(blake3::keyed_hash(&key, &e.binding_hash()).as_bytes())
+    }
+
+    #[tokio::test]
+    async fn the_enrollment_token_never_travels_in_clear() {
+        use x25519_dalek::{PublicKey, StaticSecret};
+        let token = "super-secret-token-0123456789abcdef";
+        let authority = fake_authority(vec![200]).await;
+        let kem = hex::encode(PublicKey::from(&StaticSecret::from([9u8; 32])).to_bytes());
+        let mut cfg = cfg_for(kem, vec![]);
+        cfg.authority_url = authority.url.clone();
+        cfg.token = Some(token.to_string());
+        cfg.authority_pop_pk = Some(PublicKey::from(&StaticSecret::from([1u8; 32])).to_bytes());
+        let enrolling = tokio::spawn(run_enrollment_loop(cfg));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let text = loop {
+            if let Some((_, text)) = authority.enrollments.lock().unwrap().first() {
+                break text.clone();
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the relay never enrolled"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        enrolling.abort();
+        assert!(
+            !text.contains(token),
+            "anyone on the path reads the network's enrollment token:\n{text}"
+        );
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        let proof = head
+            .lines()
+            .find_map(|l| l.strip_prefix("authorization: "))
+            .expect("the enrollment carries a proof of the token");
+        let sent: RelayEnrollment = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            proof,
+            format!("Gotham-Enroll-MAC {}", expected_token_mac(token, &sent)),
+            "a MAC of this very enrollment, keyed with the token"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rendezvous_point_accepts_the_query_key_of_every_authority_it_enrolls_with() {
+        use x25519_dalek::{PublicKey, StaticSecret};
+        let pop: Vec<[u8; 32]> = (1u8..=3)
+            .map(|i| PublicKey::from(&StaticSecret::from([i; 32])).to_bytes())
+            .collect();
+        let a1 = fake_authority_serving_pop(vec![], Some(pop[0])).await;
+        let a2 = fake_authority_serving_pop(vec![], Some(pop[1])).await;
+        let a3 = fake_authority_serving_pop(vec![], Some(pop[2])).await;
+        let kem = hex::encode(PublicKey::from(&StaticSecret::from([9u8; 32])).to_bytes());
+        let mut cfg = cfg_for(kem, vec![a2.url.clone(), a3.url.clone()]);
+        cfg.authority_url = a1.url.clone();
+        cfg.rendezvous_capable = true;
+        let queriers = crate::transport::querier_keys(None);
+        cfg.pop_key_sink = Some(queriers.clone());
+        let enrolling = tokio::spawn(run_enrollment_loop(cfg));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while a3.enrollments.lock().unwrap().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the relay never enrolled with the third authority"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        enrolling.abort();
+        assert_eq!(
+            *queriers.read().unwrap(),
+            pop,
+            "a rendezvous point answers an authority only once it holds the key that \
+             authority publishes at /pop and queries with"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_refused_for_want_of_probes_is_retried_before_the_next_one() {
+        retried_before_the_next_heartbeat(503).await;
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_refused_by_the_rate_limit_is_retried_before_the_next_one() {
+        retried_before_the_next_heartbeat(429).await;
+    }
+
+    async fn retried_before_the_next_heartbeat(refusal: u16) {
+        let accepting = fake_authority(vec![]).await;
+        let busy = fake_authority(vec![refusal]).await;
+        let mut cfg = cfg_for(hex::encode([4u8; 32]), vec![busy.url.clone()]);
+        cfg.authority_url = accepting.url.clone();
+        cfg.heartbeat = Duration::from_secs(50);
+        let enrolling = tokio::spawn(run_enrollment_loop(cfg));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+        let attempts = loop {
+            let attempts: Vec<tokio::time::Instant> = busy
+                .enrollments
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(at, _)| *at)
+                .collect();
+            if attempts.len() >= 2 || tokio::time::Instant::now() > deadline {
+                break attempts;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        enrolling.abort();
+        assert_eq!(
+            attempts.len(),
+            2,
+            "an authority answered {refusal}, and the relay waited for its next \
+             heartbeat: with 300 s heartbeats and saturated probes, or a neighbour \
+             spending the rate budget of a shared address, a relay falls out of the \
+             directory after 1800 s"
+        );
+        assert!(attempts[1] - attempts[0] < Duration::from_secs(25));
+        assert_eq!(
+            accepting.enrollments.lock().unwrap().len(),
+            1,
+            "the authority that accepted is not asked again before the heartbeat"
+        );
     }
 
     #[test]

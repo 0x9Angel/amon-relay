@@ -309,14 +309,16 @@ mod tests {
         let client = build_client_endpoint().unwrap();
         let relay = Relay::new(sk, 1000, Duration::from_secs(60), 0);
         let relay = Arc::new(Mutex::new(relay));
-        let pool = Arc::new(ConnectionPool::new(client, sk));
+        let pool = Arc::new(ConnectionPool::new(client, crate::StaticKey::new(&sk)));
         tokio::spawn(async move {
             while let Some(connecting) = server.accept().await {
                 let relay = Arc::clone(&relay);
                 let pool = Arc::clone(&pool);
                 tokio::spawn(async move {
                     if let Ok(conn) = connecting.await {
-                        let _ = serve_connection(conn, sk, relay, pool, None).await;
+                        let _ =
+                            serve_connection(conn, crate::StaticKey::new(&sk), relay, pool, None)
+                                .await;
                     }
                 });
             }
@@ -482,7 +484,10 @@ mod tests {
         let client_ep = crate::transport::build_client_endpoint().unwrap();
         let relay_exit = Relay::new(sk_exit, 1000, Duration::from_secs(60), 0);
         let relay_exit = Arc::new(Mutex::new(relay_exit));
-        let pool_exit = Arc::new(ConnectionPool::new(client_ep, sk_exit));
+        let pool_exit = Arc::new(ConnectionPool::new(
+            client_ep,
+            crate::StaticKey::new(&sk_exit),
+        ));
         tokio::spawn(async move {
             while let Some(connecting) = server_exit.accept().await {
                 let relay = Arc::clone(&relay_exit);
@@ -490,7 +495,14 @@ mod tests {
                 let handler = handler.clone();
                 tokio::spawn(async move {
                     if let Ok(conn) = connecting.await {
-                        let _ = serve_connection(conn, sk_exit, relay, pool, Some(handler)).await;
+                        let _ = serve_connection(
+                            conn,
+                            crate::StaticKey::new(&sk_exit),
+                            relay,
+                            pool,
+                            Some(handler),
+                        )
+                        .await;
                     }
                 });
             }
@@ -552,7 +564,10 @@ mod tests {
             Duration::from_secs(60),
             0,
         )));
-        let pool_exit = Arc::new(ConnectionPool::new(client_ep, sk_exit));
+        let pool_exit = Arc::new(ConnectionPool::new(
+            client_ep,
+            crate::StaticKey::new(&sk_exit),
+        ));
         tokio::spawn(async move {
             while let Some(connecting) = server_exit.accept().await {
                 let relay = Arc::clone(&relay_exit);
@@ -560,7 +575,14 @@ mod tests {
                 let handler = handler.clone();
                 tokio::spawn(async move {
                     if let Ok(conn) = connecting.await {
-                        let _ = serve_connection(conn, sk_exit, relay, pool, Some(handler)).await;
+                        let _ = serve_connection(
+                            conn,
+                            crate::StaticKey::new(&sk_exit),
+                            relay,
+                            pool,
+                            Some(handler),
+                        )
+                        .await;
                     }
                 });
             }

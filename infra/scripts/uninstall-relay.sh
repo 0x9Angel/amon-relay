@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Gotham-Commercial
+# Copyright (C) 2026 0x9Angel.
+
 set -euo pipefail
 
 KEEP_KEYS="${GOTHAM_KEEP_KEYS:-0}"
@@ -49,6 +52,7 @@ fi
 echo "[4/5] Removing binary, config, and logs..."
 rm -f "$INSTALL_DIR/bin/gotham-relay"
 rmdir "$INSTALL_DIR/bin" 2>/dev/null || true
+rm -rf "$INSTALL_DIR/share"
 rm -f "$ENVFILE"
 rmdir /etc/gotham 2>/dev/null || true
 rm -rf "$LOG_DIR"

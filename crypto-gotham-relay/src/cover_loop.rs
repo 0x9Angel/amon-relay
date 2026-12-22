@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crypto_gotham::cover::{CoverIntent, CoverMode, CoverScheduler};
 use crypto_gotham::directory::RelayDescriptor;
@@ -97,6 +98,34 @@ pub fn spawn_cover_loop<F>(
 where
     F: Fn() -> (u8, bool) + Send + 'static,
 {
+    spawn_cover_loop_with_interval(
+        client,
+        relays,
+        queue,
+        base_mode,
+        default_hop_count,
+        battery_provider,
+        poisson_interval,
+    )
+}
+
+fn poisson_interval(scheduler: &CoverScheduler) -> Duration {
+    scheduler.next_interval(&mut OsRng)
+}
+
+fn spawn_cover_loop_with_interval<F, I>(
+    client: Arc<GothamClient>,
+    relays: Arc<Vec<RelayDescriptor>>,
+    queue: Arc<Mutex<VecDeque<QueuedPacket>>>,
+    base_mode: CoverMode,
+    default_hop_count: usize,
+    battery_provider: F,
+    next_interval: I,
+) -> CoverLoopHandle
+where
+    F: Fn() -> (u8, bool) + Send + 'static,
+    I: Fn(&CoverScheduler) -> Duration + Send + 'static,
+{
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
 
     tokio::spawn(async move {
@@ -105,10 +134,7 @@ where
             let mode = base_mode.battery_adjusted(battery_pct, charging);
             let scheduler = CoverScheduler::new(mode);
 
-            let delay = {
-                let mut rng = OsRng;
-                scheduler.next_interval(&mut rng)
-            };
+            let delay = next_interval(&scheduler);
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
                 _ = &mut cancel_rx => break,
@@ -249,7 +275,6 @@ mod tests {
     use rand_chacha::ChaCha20Rng;
     use std::net::{SocketAddr, SocketAddrV4};
     use std::sync::Once;
-    use std::time::Duration;
     use tokio::sync::mpsc;
     use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -301,7 +326,7 @@ mod tests {
         sk: [u8; 32],
         tx: mpsc::UnboundedSender<Vec<u8>>,
     ) -> SocketAddrV4 {
-        let handler: DeliveryHandler = Arc::new(move |payload: Vec<u8>| {
+        let handler: DeliveryHandler = Arc::new(move |_hop, payload: Vec<u8>| {
             let _ = tx.send(payload);
         });
         let server = build_server_endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -309,7 +334,7 @@ mod tests {
         let client = build_client_endpoint().unwrap();
         let relay = Relay::new(sk, 1000, Duration::from_secs(60), 0);
         let relay = Arc::new(Mutex::new(relay));
-        let pool = Arc::new(ConnectionPool::new(client, sk));
+        let pool = Arc::new(ConnectionPool::new(client, crate::StaticKey::new(&sk)));
         tokio::spawn(async move {
             while let Some(connecting) = server.accept().await {
                 let relay = Arc::clone(&relay);
@@ -317,7 +342,14 @@ mod tests {
                 let handler = handler.clone();
                 tokio::spawn(async move {
                     if let Ok(conn) = connecting.await {
-                        let _ = serve_connection(conn, sk, relay, pool, Some(handler)).await;
+                        let _ = serve_connection(
+                            conn,
+                            crate::StaticKey::new(&sk),
+                            relay,
+                            pool,
+                            Some(handler),
+                        )
+                        .await;
                     }
                 });
             }
@@ -328,7 +360,6 @@ mod tests {
         }
     }
 
-    #[ignore]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn cover_loop_dispatches_real_message() {
         init();
@@ -348,37 +379,58 @@ mod tests {
             descriptor_from(sk_exit, addr_exit, RelayTier::Exit, "op-C"),
         ]);
 
-        let client = Arc::new(GothamClient::new(&mut r).unwrap());
+        let client = Arc::new(GothamClient::new(&mut r).unwrap().with_hop_delay(1_000));
         let queue = Arc::new(Mutex::new(VecDeque::<QueuedPacket>::new()));
 
         let marker = b"COVER-LOOP-TEST-MARKER-1234567890".to_vec();
+        let (done_tx, done_rx) = oneshot::channel();
         queue
             .lock()
             .await
-            .push_back((marker.clone(), None, None).into());
+            .push_back((marker.clone(), None, Some(done_tx)).into());
 
-        let handle = spawn_cover_loop(
+        let ticked = std::sync::atomic::AtomicBool::new(false);
+        let handle = spawn_cover_loop_with_interval(
             client,
             Arc::clone(&relays),
             Arc::clone(&queue),
             CoverMode::Paranoid,
             3,
             || (100, true),
+            move |_| {
+                if ticked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    Duration::from_secs(3600)
+                } else {
+                    Duration::ZERO
+                }
+            },
         );
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let shipped = tokio::time::timeout(Duration::from_secs(20), done_rx)
+            .await
+            .expect("the loop dispatched the queued message on its first tick")
+            .expect("the loop fired the completion instead of dropping it");
+        assert_eq!(shipped, Ok(()), "the real send must succeed");
+        assert!(
+            queue.lock().await.is_empty(),
+            "a dispatched message leaves the queue"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         let mut found = false;
-        while tokio::time::Instant::now() < deadline && !found {
-            if let Ok(Some(payload)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
-            {
-                if payload.len() >= marker.len() && payload[..marker.len()] == marker[..] {
-                    found = true;
+        while !found {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Some(payload)) => {
+                    found = payload.len() >= marker.len() && payload[..marker.len()] == marker[..];
                 }
+                Ok(None) => panic!("every relay dropped its delivery channel"),
+                Err(_) => break,
             }
         }
 
         handle.stop();
-        assert!(found, "marker payload never arrived within 30 s");
+        assert!(found, "marker payload never reached the exit within 20 s");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

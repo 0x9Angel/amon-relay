@@ -148,11 +148,18 @@ pub mod persist {
         cache.encode_into(Instant::now(), now_unix(), MAGIC, RECORD)
     }
 
+    #[must_use]
+    pub fn temporary_path(path: &Path) -> std::path::PathBuf {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".tmp");
+        std::path::PathBuf::from(name)
+    }
+
     pub fn write_encoded(buf: &[u8], path: &Path) -> std::io::Result<usize> {
         static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-        let tmp = path.with_extension("tmp");
+        let tmp = temporary_path(path);
         {
             let mut opts = std::fs::OpenOptions::new();
             opts.write(true).create(true).truncate(true);

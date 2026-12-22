@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Gotham-Commercial
+# Copyright (C) 2026 0x9Angel.
+
 $ErrorActionPreference = "Continue"
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
@@ -5,28 +8,44 @@ $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 if (-not $isAdmin) { Write-Host "Run this in an ELEVATED PowerShell (Run as Administrator)." -ForegroundColor Yellow; return }
 
 $dir = Join-Path $env:ProgramData "Gotham"
-$bin = Join-Path $dir "gotham-relay.exe"
-$out = Join-Path $dir "diagnose.out"
-$err = Join-Path $dir "diagnose.err"
-if (-not (Test-Path $bin)) { Write-Host "Relay not installed ($bin is missing). Run the installer first." -ForegroundColor Yellow; return }
+$binDir = Join-Path $env:ProgramFiles "GothamRelay"
+$bin = Join-Path $binDir "gotham-relay.exe"
+if (-not (Test-Path -LiteralPath $bin)) {
+    Write-Host "The relay is not installed under ${binDir}: it is not installed, or an older installer put it in a folder that local users can write to, and this script never runs a binary from there. Run the installer first." -ForegroundColor Yellow
+    return
+}
 
 $task = Get-ScheduledTask -TaskName GothamRelay -ErrorAction SilentlyContinue
 if ($task -and $task.Actions[0].Execute) {
-    $exe    = $task.Actions[0].Execute
+    $exe    = $task.Actions[0].Execute.Trim('"')
+    $same = $false
+    try { $same = [IO.Path]::GetFullPath($exe) -ieq [IO.Path]::GetFullPath($bin) } catch { $same = $false }
+    if (-not $same) {
+        Write-Host "The background task runs $exe, not $bin, and this script does not run a binary from anywhere else as administrator. Run the installer again: it registers the task for the binary under ${binDir}." -ForegroundColor Yellow
+        return
+    }
     $argStr = $task.Actions[0].Arguments
+    $info   = Get-ScheduledTaskInfo -TaskName GothamRelay -ErrorAction SilentlyContinue
+    if ($info) {
+        Write-Host ("Background task: {0}, last result 0x{1:X8} at {2} (this test runs as you, the task as its own account)" -f $task.State, $info.LastTaskResult, $info.LastRunTime) -ForegroundColor DarkGray
+    }
 } else {
     $key    = Join-Path $dir "relay.key"
     $exe    = $bin
     $argStr = "run --key-file `"$key`" --listen-host 0.0.0.0 --listen-port 443 --authority-url http://144.24.205.188:8443 --tier mix --heartbeat-secs 60"
 }
 
+$work = Join-Path ([IO.Path]::GetTempPath()) ("gotham-diagnose-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $work | Out-Null
+$out = Join-Path $work "diagnose.out"
+$err = Join-Path $work "diagnose.err"
+
 Write-Host "Stopping the background task, then running the relay ~20s to capture its output..."
 Write-Host "Command: $exe $argStr" -ForegroundColor DarkGray
 Stop-ScheduledTask -TaskName GothamRelay -ErrorAction SilentlyContinue | Out-Null
 Start-Sleep -Seconds 1
 
-Remove-Item $out, $err -ErrorAction SilentlyContinue
-$p = Start-Process -FilePath $exe -ArgumentList $argStr -NoNewWindow -PassThru `
+$p = Start-Process -FilePath $exe -ArgumentList $argStr -NoNewWindow -PassThru -WorkingDirectory $binDir `
         -RedirectStandardOutput $out -RedirectStandardError $err
 Start-Sleep -Seconds 20
 if (-not $p.HasExited) { $p.Kill(); $exit = "(still running after 20s — normal if it enrolled; stopped it)" }
@@ -34,6 +53,7 @@ else { $exit = "(the relay EXITED on its own with code $($p.ExitCode) — it cra
 
 $text = ((Get-Content $out -Raw -ErrorAction SilentlyContinue) + "`n" +
          (Get-Content $err -Raw -ErrorAction SilentlyContinue)).Trim()
+Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 
 Write-Host ""
 Write-Host "===== RELAY OUTPUT =====" -ForegroundColor Cyan
@@ -53,7 +73,7 @@ if ($pubkey) {
     }
 }
 if ($text -match "error: (unexpected argument|invalid value|a value is required)") {
-    Write-Host "[FIX] The relay rejected its own settings and stopped. Re-run the latest installer: it rewrites the task." -ForegroundColor Yellow
+    Write-Host "[FIX] The relay rejected its own settings and stopped. Re-run the latest installer: it rewrites the task, and it keeps the enrollment token the relay already has." -ForegroundColor Yellow
 }
 elseif ($text -match "enrolled with directory authority") {
     if ($listed -ge 2) {
@@ -62,8 +82,9 @@ elseif ($text -match "enrolled with directory authority") {
         Write-Host "[INFO] Enrolled, but published by only $listed of $($auths.Count) authorities." -ForegroundColor Yellow
         Write-Host "      Each operator can have at most 5 published relays, and each network 3 per /24 and 8 per /16."
         Write-Host "      If your operator name already has 5 relays, this one is accepted but stays unpublished."
-        Write-Host "      If the installer said 0 authorities while this test enrolls, the background task lacks the"
-        Write-Host "      enrollment token: re-run the latest installer with `$env:GOTHAM_ENROLL_TOKEN set."
+        Write-Host "      If the installer said 0 authorities while this test enrolls, the background task, which runs"
+        Write-Host "      as its own account, lacks the token or cannot read its files (its last result is shown above):"
+        Write-Host "      re-run the latest installer with `$env:GOTHAM_ENROLL_TOKEN set."
     }
 }
 elseif ($text -match "missing or invalid enroll token") {

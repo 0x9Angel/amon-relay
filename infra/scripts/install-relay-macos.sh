@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Gotham-Commercial
+# Copyright (C) 2026 0x9Angel.
+
 set -euo pipefail
 
 for amon_name in OPERATOR TIER ENROLL_TOKEN PORT COUNTRY AUTHORITY_URL EXTRA_AUTHORITY_URLS AUTHORITY_SET ADVERTISE_IP ADVERTISE_ADDR RENDEZVOUS QUORUM_NEEDED; do
@@ -13,13 +16,102 @@ TIER="${GOTHAM_TIER:-mix}"
 PORT="${GOTHAM_PORT:-443}"
 OPERATOR="${GOTHAM_OPERATOR:-}"
 ENROLL_TOKEN="${GOTHAM_ENROLL_TOKEN:-}"
+PINNED_AUTHORITIES="${GOTHAM_AUTHORITY_SET:-http://144.24.205.188:8443@09135905bd19175f9f8c41ea4ad5db3f50c2f6dd3dc5ce3ade37319f30375fb7,http://84.235.232.196:8443@2602cd15da3b8d308fdc03a2c2d2bc643619561673984a03f3f43c879a513284,http://84.235.228.107:8443@56f73eeef2d011ea3e30122e9fcd1de193c80adebea11ee9df4320624c464e47}"
 REPO="0x9Angel/amon-relay"
 
 BIN=/usr/local/bin/gotham-relay
+NOTICE_DIR=/usr/local/share/doc/gotham-relay
+NOTICES=(THIRD-PARTY-NOTICES.md LICENSE-AGPL.txt LICENSE)
 STATE_DIR=/usr/local/var/gotham-relay
 KEYFILE="$STATE_DIR/relay.key"
 LOG="$STATE_DIR/relay.log"
 PLIST=/Library/LaunchDaemons/org.gotham.relay.plist
+
+GOTHAM_RELEASE_SIGNER=""
+GOTHAM_MIN_RELEASE_TAG="v0.12.3"
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d' ' -f1
+  else
+    shasum -a 256 "$1" | cut -d' ' -f1
+  fi
+}
+
+tag_is_below() {
+  local tag="$1" floor="$2" t f i
+  local re='^v([0-9]+)\.([0-9]+)\.([0-9]+)([.-][0-9A-Za-z.-]+)?$'
+  [[ "$tag" =~ $re ]] || return 0
+  t=("${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}")
+  local tag_suffix="${BASH_REMATCH[4]}"
+  [[ "$floor" =~ $re ]] || return 0
+  f=("${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}")
+  local floor_suffix="${BASH_REMATCH[4]}"
+  for i in 0 1 2; do
+    (( 10#${t[i]} < 10#${f[i]} )) && return 0
+    (( 10#${t[i]} > 10#${f[i]} )) && return 1
+  done
+  [[ -n "$tag_suffix" && -z "$floor_suffix" ]]
+}
+
+ssh_keygen_gap() {
+  local signer="$1" version need
+  version="$(ssh -V 2>&1 | sed -n 's/^OpenSSH[A-Za-z_]*_\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1.\2/p' | head -1)"
+  [[ -n "$version" ]] || return 1
+  need="8.1"
+  case "$signer" in *" sk-ssh-ed25519@openssh.com "*) need="8.2" ;; esac
+  if (( 10#${version%%.*} < 10#${need%%.*} || ( 10#${version%%.*} == 10#${need%%.*} && 10#${version##*.} < 10#${need##*.} ) )); then
+    echo "this host has OpenSSH $version and the pinned release key needs OpenSSH $need or later"
+    return 0
+  fi
+  return 1
+}
+
+verify_listed() {
+  local dir="$1" name="$2" expected
+  expected="$(awk -v a="$name" '$2 == a && NF == 2 { print $1 }' "$dir/SHA256SUMS")"
+  if [[ ! "$expected" =~ ^[0-9a-f]{64}$ || "$(sha256_of "$dir/$name")" != "$expected" ]]; then
+    echo "[!] $name is not the one the signed SHA256SUMS of $RELEASE_TAG lists: refusing to install the relay without it." >&2
+    return 1
+  fi
+}
+
+verify_release() {
+  local dir="$1" asset="$2" want_tag="${3:-}" tag expected gap
+  if [[ -z "$GOTHAM_RELEASE_SIGNER" ]]; then
+    echo "[!] This script pins no release signing key yet, so it cannot tell the published $asset from a substituted one: refusing to install it." >&2
+    return 1
+  fi
+  if ! command -v ssh-keygen >/dev/null 2>&1; then
+    echo "[!] ssh-keygen (OpenSSH 8.1 or later) checks the release signature and is missing: refusing to install $asset." >&2
+    return 1
+  fi
+  printf '%s\n' "$GOTHAM_RELEASE_SIGNER" > "$dir/release-signers"
+  if ! ssh-keygen -Y verify -f "$dir/release-signers" -I gotham-release -n gotham-release \
+      -s "$dir/SHA256SUMS.sig" < "$dir/SHA256SUMS" >/dev/null 2>&1; then
+    if gap="$(ssh_keygen_gap "$GOTHAM_RELEASE_SIGNER")"; then
+      echo "[!] The release signature cannot be checked here: $gap. Install a newer OpenSSH, then run this again: refusing to install $asset." >&2
+    else
+      echo "[!] SHA256SUMS is not signed by the release key this script pins: refusing to install $asset." >&2
+    fi
+    return 1
+  fi
+  tag="$(awk '$1 == "release" && NF == 2 { print $2; exit }' "$dir/SHA256SUMS")"
+  if [[ -z "$tag" || ( -n "$want_tag" && "$tag" != "$want_tag" ) ]]; then
+    echo "[!] The signed SHA256SUMS is for release '${tag:-?}', not '$want_tag': refusing to install $asset." >&2
+    return 1
+  fi
+  if tag_is_below "$tag" "$GOTHAM_MIN_RELEASE_TAG"; then
+    echo "[!] The signed SHA256SUMS is for release '$tag', which is not $GOTHAM_MIN_RELEASE_TAG or later, the oldest this script accepts: refusing to install $asset." >&2
+    return 1
+  fi
+  expected="$(awk -v a="$asset" '$2 == a && NF == 2 { print $1 }' "$dir/SHA256SUMS")"
+  if [[ ! "$expected" =~ ^[0-9a-f]{64}$ || "$(sha256_of "$dir/$asset")" != "$expected" ]]; then
+    echo "[!] $asset is not the one the signed SHA256SUMS of $tag lists: refusing to install it." >&2
+    return 1
+  fi
+  RELEASE_TAG="$tag"
+}
 
 [[ "$(id -u)" -eq 0 ]] || { echo "Run with sudo: sudo bash $0"; exit 1; }
 case "$TIER" in entry|mix|exit) ;; *) echo "[!] AMON_TIER must be entry|mix|exit (got '$TIER')"; exit 1;; esac
@@ -43,10 +135,10 @@ fi
     echo "    (got '$OPERATOR')"
     exit 1
 }
-[[ "$PORT" =~ ^[0-9]{1,5}$ ]] && (( PORT >= 1 && PORT <= 65535 )) || {
+if [[ ! "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( PORT > 65535 )); then
     echo "[!] AMON_PORT must be a number from 1 to 65535 (got '$PORT')"
     exit 1
-}
+fi
 
 case "$(uname -m)" in
   arm64)  ASSET=gotham-relay-macos-aarch64 ;;
@@ -61,14 +153,33 @@ case "$(uname -m)" in
   *) echo "[!] unsupported CPU arch: $(uname -m)"; exit 1 ;;
 esac
 
-echo "[1/5] Downloading + verifying $ASSET (latest release)…"
+echo "[1/5] Downloading $ASSET (latest release) and checking its signature…"
 mkdir -p "$(dirname "$BIN")" "$STATE_DIR"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 base="https://github.com/$REPO/releases/latest/download"
-curl -fsSL "$base/$ASSET"        -o "$TMP/$ASSET"
-curl -fsSL "$base/$ASSET.sha256" -o "$TMP/$ASSET.sha256"
-( cd "$TMP" && shasum -a 256 -c "$ASSET.sha256" ) || { echo "[!] Checksum verification FAILED — refusing to install."; exit 1; }
+curl -fsSL "$base/$ASSET" -o "$TMP/$ASSET" || {
+    echo "[!] $base/$ASSET could not be downloaded: the latest release of $REPO has no build for this system. Nothing has been installed." >&2
+    exit 1; }
+for f in SHA256SUMS SHA256SUMS.sig; do
+    curl -fsSL "$base/$f" -o "$TMP/$f" || {
+        echo "[!] The latest release of $REPO carries no signed SHA256SUMS ($base/$f could not be downloaded): it was published before releases were signed. Nothing has been installed; run this again once a signed release is out." >&2
+        exit 1; }
+done
+for f in "${NOTICES[@]}"; do
+    curl -fsSL "$base/$f" -o "$TMP/$f" || {
+        echo "[!] The latest release of $REPO carries no $f, which every release ships with the relay ($base/$f could not be downloaded). Nothing has been installed." >&2
+        exit 1; }
+done
+verify_release "$TMP" "$ASSET" || exit 1
+for f in "${NOTICES[@]}"; do
+    verify_listed "$TMP" "$f" || exit 1
+done
+echo "    $ASSET of $RELEASE_TAG, signed by the release key"
 install -m 0755 "$TMP/$ASSET" "$BIN"
+install -d -m 0755 "$NOTICE_DIR"
+for f in "${NOTICES[@]}"; do
+    install -m 0644 "$TMP/$f" "$NOTICE_DIR/$f"
+done
 
 echo "[2/5] Generating relay identity (if absent)…"
 [[ -f "$KEYFILE" ]] || "$BIN" keygen --key-file "$KEYFILE"
@@ -85,16 +196,26 @@ case "${GOTHAM_RENDEZVOUS:-auto}" in
      else MODE="rendezvous"; fi ;;
 esac
 
+pick_rendezvous() {
+    local out spec re='^([0-9a-fA-F]{64}) ([][0-9A-Fa-f.:]{7,64})$'
+    local args=()
+    R_KEM=""; R_ADDR=""
+    for spec in ${PINNED_AUTHORITIES//,/ }; do
+        args+=(--authority "$spec")
+    done
+    out="$("$BIN" rendezvous-point "${args[@]}" --quorum "${GOTHAM_QUORUM_NEEDED:-2}" 2>/dev/null)" || return 1
+    [[ "$out" =~ $re ]] || return 1
+    R_KEM="${BASH_REMATCH[1]}"
+    R_ADDR="${BASH_REMATCH[2]}"
+}
+
 if [[ "$MODE" == "rendezvous" ]]; then
     echo "    No reachable public address — enrolling via a RENDEZVOUS point (RFC B3, works behind CGNAT/4G-5G)."
-    DIR_JSON="$(curl -fsSL --max-time 10 "$AUTHORITY_URL/directory" || true)"
-    R_LINE="$(printf '%s' "$DIR_JSON" | tr '{' '\n' | grep '"rendezvous_capable":true' | head -1)"
-    R_KEM="$(printf '%s'  "$R_LINE" | sed -n 's/.*"kem_pubkey_hex":"\([0-9a-fA-F]*\)".*/\1/p')"
-    R_ADDR="$(printf '%s' "$R_LINE" | sed -n 's/.*"addr":"\([0-9.:]*\)".*/\1/p')"
-    if [[ -z "$R_KEM" || -z "$R_ADDR" ]]; then
-        echo "[!] No rendezvous point is currently available from $AUTHORITY_URL."
+    if ! pick_rendezvous; then
+        echo "[!] No rendezvous point is available that the pinned authorities sign and list."
         echo "    An operator must run a public relay with --rendezvous-capable, or set"
         echo "    AMON_ADVERTISE_IP=<reachable.ip> if you CAN port-forward UDP $PORT."
+        echo "    (On your own authorities, set AMON_AUTHORITY_SET=URL@KEY,URL@KEY,… to their keys.)"
         exit 1
     fi
     echo "    Rendezvous relay: $R_ADDR"

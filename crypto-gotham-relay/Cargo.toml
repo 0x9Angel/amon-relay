@@ -1,6 +1,9 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Gotham-Commercial
+# Copyright (C) 2026 0x9Angel.
+
 [package]
 name = "crypto-gotham-relay"
-version = "0.1.0"
+version = "0.12.4"
 edition = "2021"
 license = "AGPL-3.0-or-later OR LicenseRef-Gotham-Commercial"
 description = "Standalone Gotham mixnet relay daemon"
@@ -46,4 +49,5 @@ futures = "0.3"
 
 [dev-dependencies]
 proptest = "1"
+blake3 = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync", "test-util"] }

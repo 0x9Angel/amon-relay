@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Gotham-Commercial
+# Copyright (C) 2026 0x9Angel.
 
 [Unit]
 Description=Amon network relay
@@ -13,7 +15,6 @@ WorkingDirectory=/var/lib/gotham-relay
 ExecStart=/usr/local/bin/gotham-relay run \
   --key-file /var/lib/gotham-relay/identity.key \
   --listen-port 443 \
-  --delay-micros 20000 \
   --replay-size 1000000 \
   --replay-ttl-secs 300
 

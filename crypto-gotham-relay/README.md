@@ -101,6 +101,9 @@ Both units apply strict systemd hardening (`ProtectSystem=strict`,
 `systemd-analyze security gotham-relay` after enabling — the target score is
 ≤ 1.5.
 
+A relay forwards only to public addresses, never to its own, and limits how often it dials an address that never completed a handshake; refusals are counted in the log, without the address.
+`--allow-private-next-hops` lifts the public-address rule for a local test network; never set it on a relay reachable from the Internet.
+
 ## Privacy posture
 
 At the default log level (`info`) the relay records **no user IP addresses and

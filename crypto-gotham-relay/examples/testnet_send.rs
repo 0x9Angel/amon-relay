@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Gotham-Commercial
+// Copyright (C) 2026 0x9Angel.
+
 use crypto_gotham::directory::SignedDirectory;
 use crypto_gotham_relay::GothamClient;
 use rand::rngs::OsRng;
@@ -21,7 +24,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let recipient_pk = PublicKey::from(&StaticSecret::random_from_rng(OsRng)).to_bytes();
     let sender_pk = PublicKey::from(&StaticSecret::random_from_rng(OsRng)).to_bytes();
 
-    let body = b"hello over a real 3-process Gotham testnet".to_vec();
+    let body = b"hello over a real 3-process Amon network testnet".to_vec();
     let mut rng = OsRng;
     let client = GothamClient::new(&mut rng)?;
     client

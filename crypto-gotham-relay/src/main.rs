@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-Gotham-Commercial
 // Copyright (C) 2026 0x9Angel.
 
+use std::io::{BufReader, BufWriter};
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use crypto_gotham::mailbox::{Mailbox, MailboxPolicy, MailboxSnapshot};
+use crypto_gotham::mailbox::{
+    Mailbox, MailboxLimits, MailboxPolicy, MailboxSnapshot, Tallies, DEFAULT_STORE_BYTES,
+    SNAPSHOT_SLICE_BYTES,
+};
 use rand::{rngs::OsRng, RngCore};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
@@ -15,11 +19,29 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroize;
 
 use crypto_gotham::directory::{DirectoryDoc, RelayDescriptor, RelayTier, SignedDirectory};
+use crypto_gotham_relay::limits::{
+    DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS_PER_SITE, DEFAULT_MAX_CONNECTIONS_PER_SOURCE,
+};
+use crypto_gotham_relay::pool::next_hops::{spawn_refusal_report, NextHops};
 use crypto_gotham_relay::Relay;
 use ed25519_dalek::SigningKey;
 use serde::Deserialize;
 
 const UPNP_LEASE_SECS: u32 = 3600;
+const REFUSAL_REPORT_EVERY: Duration = Duration::from_secs(60);
+
+fn serve_limits(
+    max_connections: u32,
+    max_per_source: u32,
+    max_per_site: u32,
+) -> crypto_gotham_relay::limits::ServeLimits {
+    crypto_gotham_relay::limits::ServeLimits {
+        max_connections: max_connections as usize,
+        max_per_source: max_per_source as usize,
+        max_per_site: max_per_site as usize,
+        ..crypto_gotham_relay::limits::ServeLimits::default()
+    }
+}
 
 async fn shutdown_signal() {
     #[cfg(unix)]
@@ -45,7 +67,7 @@ async fn shutdown_signal() {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "gotham-relay", version, about = "Gotham mixnet relay")]
+#[command(name = "gotham-relay", version, about = "Amon network relay")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -73,7 +95,10 @@ enum Cmd {
         #[arg(long)]
         key_file: PathBuf,
     },
-    #[command(about = "Say whether this relay is actually carrying traffic, in plain language")]
+    #[command(
+        about = "Say whether this relay is actually carrying traffic, in plain language",
+        long_about = "Say whether this relay is actually carrying traffic, in plain language.\n\nA volunteer who runs the installer gets a binary that starts, a service that reports \"active\", and no way whatsoever to tell that the network is ignoring them. Enrolling with one authority is not enough (clients need a quorum), an unlabelled relay is never selected, and a relay whose UDP port is filtered by the provider looks healthy from the inside. All of those produce a relay that runs and carries nothing."
+    )]
     Doctor {
         #[arg(help = "Path to the X25519 identity secret key", long)]
         key_file: PathBuf,
@@ -86,6 +111,25 @@ enum Cmd {
 
         #[arg(
             help = "How many authorities must list us for clients to accept the relay",
+            long,
+            default_value_t = 2
+        )]
+        quorum: usize,
+    },
+    #[command(
+        about = "Print a rendezvous point that pinned authorities signed, for the installers",
+        long_about = "Print a rendezvous point that pinned authorities signed, for the installers.\n\nReads the directory of every `--authority`, keeps only those signed by the Ed25519 key given with the URL, and prints `KEM-PUBLIC-KEY-HEX ADDRESS` of the first rendezvous-capable relay that at least `--quorum` of them list at the same public address. Exits 1, printing nothing, when no authority's directory verifies or no relay qualifies: an installer that cannot verify its rendezvous point does not pick one."
+    )]
+    RendezvousPoint {
+        #[arg(
+            help = "A pinned authority as URL@ED25519-PUBLIC-KEY-HEX. Repeat the flag",
+            long,
+            required = true
+        )]
+        authority: Vec<String>,
+
+        #[arg(
+            help = "How many of the authorities must list the same relay at the same address",
             long,
             default_value_t = 2
         )]
@@ -112,6 +156,7 @@ enum Cmd {
 
         #[arg(
             help = "Mean Poisson delay in microseconds",
+            long_help = "Mean Poisson delay in microseconds.\n\nAn earlier default of 20 ms sat below the jitter of an ordinary internet path: an observer watching a relay's two links could pair packets by arrival order with no statistics at all, so the hold cost latency and bought no mixing. This is the fallback applied to any packet carrying `delay_micros == 0` (cover traffic, older senders), so it has to be a value that actually mixes. 500 ms is the Balanced mean.",
             long,
             default_value_t = 500_000
         )]
@@ -132,13 +177,15 @@ enum Cmd {
         replay_ttl_secs: u64,
 
         #[arg(
-            help = "Keep the replay cache across restarts, at this path (F-25)",
+            help = "Keep the replay cache across restarts, at this path",
+            long_help = "Keep the replay cache across restarts, at this path.\n\nWithout it the cache lives only in RAM: a restart forgets every packet this relay has seen, and one captured beforehand and replayed after is accepted as fresh. That is a confirmation attack for the price of waiting for an upgrade window. The file holds γ MACs and timestamps only — no addresses, no payloads — but read the Privacy posture section of crypto-gotham-relay/README.md before enabling it on a machine that might be seized: it does record that SOME packet passed, and when.",
             long
         )]
         replay_cache_path: Option<PathBuf>,
 
         #[arg(
-            help = "Refuse headers built with the v2 MAC construction (F-01)",
+            help = "Refuse headers built with the v2 MAC construction",
+            long_help = "Refuse headers built with the v2 MAC construction.\n\nv2 authenticates ONE slot of the routing block, which is the tagging channel: an entry relay marks the exit's slot, a colluding exit reads it back, and the packet still routes. Off by default so clients that have not updated keep working; turn it on once every client this relay serves emits VERSION 3 — with it on, every packet from an un-updated client is dropped.\n\nThe relay logs loudly while it is off and v2 traffic arrives. The first build shipped that log message naming this flag before the flag existed; an operator who followed it took their relay down on `unexpected argument`. It exists now.",
             long,
             default_value_t = false
         )]
@@ -157,6 +204,31 @@ enum Cmd {
             default_value_t = 0
         )]
         max_bytes_per_day: u64,
+
+        #[arg(
+            help = "Most connections served at once, all sources together",
+            long,
+            default_value_t = DEFAULT_MAX_CONNECTIONS as u32,
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        max_connections: u32,
+
+        #[arg(
+            help = "Most connections served at once from one IPv4 address or one IPv6 /64",
+            long_help = "Most connections served at once from one IPv4 address or one IPv6 /64.\n\nAn app opens a fresh connection for every mailbox read and every deposit, so an office or carrier-grade NAT that puts hundreds of users behind one address can reach the default. Connections over the cap are closed at once and counted; the relay warns once a minute, without naming anyone, how many it turned away. Raise this when that warning shows genuine traffic.",
+            long,
+            default_value_t = DEFAULT_MAX_CONNECTIONS_PER_SOURCE as u32,
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        max_connections_per_source: u32,
+
+        #[arg(
+            help = "Most connections served at once from one IPv6 /48 site",
+            long,
+            default_value_t = DEFAULT_MAX_CONNECTIONS_PER_SITE as u32,
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
+        max_connections_per_site: u32,
 
         #[arg(
             help = "Directory authority base URL (e.g. `https://dir.example.org`). When set, the relay auto-enrolls and heartbeats so the network forms itself — no manual directory editing. Requires `--advertise-addr`",
@@ -209,11 +281,17 @@ enum Cmd {
         authority_pop_key: Option<String>,
 
         #[arg(
-            help = "Bearer token for the authority's `/enroll` (closed test). Also read from `GOTHAM_ENROLL_TOKEN`",
+            help = "Enrollment token given by the authority operator. Also read from `GOTHAM_ENROLL_TOKEN`. It never leaves this relay: each enrollment carries a MAC keyed with it",
             long,
             env = "GOTHAM_ENROLL_TOKEN"
         )]
         enroll_token: Option<String>,
+
+        #[arg(
+            help = "Read the enrollment token from this file (first line, trimmed); it takes precedence over `--enroll-token` and `GOTHAM_ENROLL_TOKEN`. On Unix the file must not be readable by every local user",
+            long
+        )]
+        enroll_token_file: Option<PathBuf>,
 
         #[arg(
             help = "Tier to advertise: `entry|mix|exit`. Default `mix` (a middle hop sees neither the client nor the recipient — safest for volunteers)",
@@ -226,7 +304,7 @@ enum Cmd {
         country: Option<String>,
 
         #[arg(
-            help = "Optional operator nickname to publish (transparency only)",
+            help = "Operator nickname to publish. Clients never put two relays of one operator on a path, and an unlabelled relay is never routed. With a per-operator enrollment token, it must be the operator the token was issued to",
             long
         )]
         operator: Option<String>,
@@ -252,11 +330,49 @@ enum Cmd {
         mailbox_store: Option<PathBuf>,
 
         #[arg(
-            help = "TRANSITION ONLY — serve mailbox fetches that carry no possession proof (SEC-MBX-01)",
+            help = "Most bytes of sealed mail the mailbox keeps (default: an eighth of the machine's memory, between 32 MiB and 512 MiB)",
+            long_help = "Most bytes of sealed mail the mailbox keeps.\n\nThe whole store lives in memory, and so does the slice of it being written to the snapshot every five minutes. Left unset, the relay takes an eighth of the machine's memory where it can read it (Linux), never less than 32 MiB nor more than 512 MiB, and every other ceiling of the mailbox follows from it: messages, mailboxes, and each sender's share. Raise it on a host with memory to spare, or lower it on a small one. A snapshot written under a larger ceiling is cut to this one, soonest-to-expire mail first, when the relay restarts.",
+            long,
+            value_parser = clap::value_parser!(u64).range(1048576..)
+        )]
+        mailbox_max_bytes: Option<u64>,
+
+        #[arg(
+            help = "Most sealed messages the mailbox keeps (default: follows --mailbox-max-bytes, at most 1000000)",
+            long,
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
+        mailbox_max_messages: Option<u64>,
+
+        #[arg(
+            help = "Most mailboxes the mailbox keeps (default: follows --mailbox-max-bytes, at most 100000)",
+            long,
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
+        mailbox_max_mailboxes: Option<u64>,
+
+        #[arg(
+            help = "TRANSITION ONLY — serve mailbox fetches that carry no possession proof",
+            long_help = "TRANSITION ONLY — serve mailbox fetches that carry no possession proof.\n\nA fetch REMOVES the messages it returns, and a mailbox address is just `blake3(domain || recipient_pubkey)` over a PUBLIC key. With this flag set, anyone ever handed a user's network public key — every contact, anyone holding an invitation URI — can silently delete that user's offline messages. Set it only while clients that predate the proof are still in the field, and drop it as soon as they update.",
             long,
             default_value_t = false
         )]
         allow_unauthenticated_mailbox_fetch: bool,
+
+        #[arg(
+            help = "Refuse mixnet mailbox fetches whose reply block carries no issue stamp",
+            long_help = "Refuse mixnet mailbox fetches whose reply block carries no issue stamp.\n\nA fetch sent over the mixnet hands this host a single-use reply block (SURB): the host drains the mailbox and sends the mail back along it. A relay on the forward path that kept a copy of the request can send it again later, and whatever arrived in the meantime is drained into a block the owner has already used: that mail is lost. A request whose reply block is stamped with the minute it was issued is served once, and only while the stamp lies between ten minutes behind and two minutes ahead of this host's clock; an unstamped one cannot be told apart from its replay. Apps up to 2.4.5 never stamp, and fetch over the mixnet as soon as the directory offers three-hop paths: with this flag set, those fetches go unanswered. Set it once every app you serve stamps its requests.",
+            long,
+            default_value_t = false
+        )]
+        refuse_unstamped_surb_fetch: bool,
+
+        #[arg(
+            help = "LOCAL TEST NETWORKS ONLY: forward to loopback, private and other non-public addresses",
+            long,
+            default_value_t = false
+        )]
+        allow_private_next_hops: bool,
 
         #[arg(
             help = "Enable peer-to-peer directory gossip (serves `gotham-dir/1` and runs anti-entropy). Requires `--advert-key`, `--admission-cert`, `--authority-set`, and `--advertise-addr`",
@@ -300,7 +416,7 @@ enum Cmd {
         gossip_interval_secs: u64,
     },
     #[command(
-        about = "Sign a directory document (Ed25519) from a JSON list of relays. Used by `infra/scripts/sign-directory.sh` to produce a `gotham-bootstrap.json` that each Crypto app instance trusts"
+        about = "Sign a directory document (Ed25519) from a JSON list of relays. Used by `infra/scripts/sign-directory.sh` to produce a `gotham-bootstrap.json` that each Amon Messenger app trusts"
     )]
     SignDirectory {
         #[arg(
@@ -359,6 +475,33 @@ fn read_key_file(path: &PathBuf) -> std::io::Result<[u8; 32]> {
     Ok(out)
 }
 
+fn read_enroll_token_file(path: &PathBuf) -> std::io::Result<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
+        if mode & 0o007 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} is mode {mode:o}: the enrollment token must not be readable by \
+                     every local user; run `chmod o-rwx` on it",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    let raw = zeroize::Zeroizing::new(std::fs::read_to_string(path)?);
+    let token = raw.lines().next().unwrap_or_default().trim().to_string();
+    if token.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} holds no enrollment token", path.display()),
+        ));
+    }
+    Ok(token)
+}
+
 fn write_key_file(path: &PathBuf, sk: &[u8; 32]) -> std::io::Result<()> {
     if path.exists() {
         return Err(std::io::Error::new(
@@ -388,56 +531,193 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-fn load_mailbox(path: Option<&PathBuf>) -> Mailbox {
-    let Some(path) = path else {
-        return Mailbox::with_defaults();
-    };
-    match std::fs::read(path) {
-        Ok(bytes) => match rmp_serde::from_slice::<MailboxSnapshot>(&bytes) {
-            Ok(snap) => {
-                let m = Mailbox::from_snapshot(MailboxPolicy::default(), snap, now_unix());
-                info!(pending = m.total(), "loaded mailbox snapshot from disk");
-                m
-            }
-            Err(e) => {
-                warn!(error = %e, "mailbox snapshot corrupt — starting empty");
-                Mailbox::with_defaults()
-            }
-        },
-        Err(_) => Mailbox::with_defaults(),
+const MIN_AUTO_MAILBOX_BYTES: usize = 32 * 1024 * 1024;
+
+const MEMORY_SHARE_OF_THE_MAILBOX: u64 = 8;
+
+fn default_mailbox_bytes(ram: Option<u64>) -> usize {
+    ram.map_or(DEFAULT_STORE_BYTES, |ram| {
+        usize::try_from(ram / MEMORY_SHARE_OF_THE_MAILBOX)
+            .unwrap_or(DEFAULT_STORE_BYTES)
+            .clamp(MIN_AUTO_MAILBOX_BYTES, DEFAULT_STORE_BYTES)
+    })
+}
+
+fn parse_meminfo_total(meminfo: &str) -> Option<u64> {
+    let kib: u64 = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?
+        .trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse()
+        .ok()?;
+    kib.checked_mul(1024)
+}
+
+fn total_ram_bytes() -> Option<u64> {
+    parse_meminfo_total(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+fn mailbox_policy(
+    max_bytes: Option<u64>,
+    max_messages: Option<u64>,
+    max_mailboxes: Option<u64>,
+    ram: Option<u64>,
+) -> MailboxPolicy {
+    let as_usize = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+    let bytes = max_bytes.map_or_else(|| default_mailbox_bytes(ram), as_usize);
+    let base = MailboxLimits::for_bytes(bytes);
+    MailboxPolicy::sized(MailboxLimits {
+        bytes,
+        messages: max_messages.map_or(base.messages, as_usize),
+        mailboxes: max_mailboxes.map_or(base.mailboxes, as_usize),
+    })
+}
+
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".");
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn set_aside_as(path: &Path, why: &str) -> PathBuf {
+    beside(path, why)
+}
+
+fn temporary_snapshot(path: &Path) -> PathBuf {
+    beside(path, "tmp")
+}
+
+fn set_aside(path: &Path, why: &str) {
+    let aside = set_aside_as(path, why);
+    match std::fs::rename(path, &aside) {
+        Ok(()) => {
+            warn!(kept_as = %aside.display(), "the unreadable mailbox snapshot was kept aside")
+        }
+        Err(e) => warn!(error = %e, "could not keep the unreadable mailbox snapshot aside"),
     }
 }
 
-fn persist_mailbox(path: &PathBuf, snap: &MailboxSnapshot) -> std::io::Result<()> {
-    let bytes = rmp_serde::to_vec_named(snap).map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("serialize mailbox snapshot: {e}"),
-        )
-    })?;
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, &bytes)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+fn load_mailbox(path: Option<&PathBuf>, policy: MailboxPolicy) -> Mailbox {
+    let start_empty = |policy: MailboxPolicy| {
+        Mailbox::from_snapshot(policy, MailboxSnapshot::default(), now_unix())
+    };
+    let Some(path) = path else {
+        return start_empty(policy);
+    };
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return start_empty(policy),
+        Err(e) => {
+            warn!(error = %e, "mailbox snapshot cannot be opened — starting empty");
+            set_aside(path, "unreadable");
+            return start_empty(policy);
+        }
+    };
+    match rmp_serde::from_read::<_, MailboxSnapshot>(BufReader::new(file)) {
+        Ok(snap) => {
+            let mut m = Mailbox::from_snapshot(policy, snap, now_unix());
+            let cut = m.take_tallies().cut_on_restore;
+            info!(
+                pending = m.total(),
+                cut_to_the_ceilings = cut,
+                "loaded mailbox snapshot from disk"
+            );
+            if cut > 0 {
+                warn!(
+                    cut,
+                    "the snapshot held more than this relay's mailbox ceilings allow; the mail \
+                     soonest to expire was dropped (see --mailbox-max-bytes)"
+                );
+            }
+            m
+        }
+        Err(e) => {
+            warn!(error = %e, "mailbox snapshot corrupt — starting empty");
+            set_aside(path, "corrupt");
+            start_empty(policy)
+        }
+    }
+}
+
+fn persist_mailbox(path: &Path, handle: &Mutex<Mailbox>) -> std::io::Result<()> {
+    static ONE_SNAPSHOT_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = ONE_SNAPSHOT_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (ids, served) = {
+        let mb = handle.blocking_lock();
+        (mb.box_ids(), mb.surb_served_through())
+    };
+    let tmp = temporary_snapshot(path);
+    let written = (|| {
+        let mut out = BufWriter::new(std::fs::File::create(&tmp)?);
+        crypto_gotham::mailbox::write_snapshot(&mut out, &ids, served, |ids| {
+            handle
+                .blocking_lock()
+                .snapshot_slice(ids, SNAPSHOT_SLICE_BYTES)
+        })
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("serialize mailbox snapshot: {e}"),
+            )
+        })?;
+        out.into_inner().map_err(|e| e.into_error())?.sync_all()
+    })();
+    match written {
+        Ok(()) => std::fs::rename(&tmp, path),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+async fn persist_in_background(handle: Arc<Mutex<Mailbox>>, path: PathBuf, when: &'static str) {
+    match tokio::task::spawn_blocking(move || persist_mailbox(&path, &handle)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => warn!(error = %e, when, "mailbox: snapshot failed"),
+        Err(e) => warn!(error = %e, when, "mailbox: snapshot task did not finish"),
+    }
+}
+
+const MAILBOX_MAINTENANCE_SECS: u64 = 300;
+
+fn report_tallies(tallies: Tallies) {
+    if tallies == Tallies::default() {
+        return;
+    }
+    warn!(
+        window_secs = MAILBOX_MAINTENANCE_SECS,
+        rolled = tallies.rolled,
+        refused_share = tallies.refused_share,
+        refused_mailbox = tallies.refused_mailbox,
+        refused_store = tallies.refused_store,
+        "mailbox: deposits were refused for a sender's share, a recipient's room or a full store, \
+         or a relay delivering over the mixnet had its oldest envelopes rolled out to make room \
+         for newer ones"
+    );
 }
 
 fn spawn_mailbox_maintenance(handle: Arc<Mutex<Mailbox>>, store_path: Option<PathBuf>) {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(300));
+        let mut tick = tokio::time::interval(Duration::from_secs(MAILBOX_MAINTENANCE_SECS));
         loop {
             tick.tick().await;
-            let snap = {
+            let tallies = {
                 let mut mb = handle.lock().await;
                 let removed = mb.prune_expired(now_unix());
                 if removed > 0 {
                     info!(removed, "mailbox: pruned expired entries");
                 }
-                store_path.as_ref().map(|_| mb.snapshot())
+                mb.take_tallies()
             };
-            if let (Some(snap), Some(path)) = (snap, store_path.as_ref()) {
-                if let Err(e) = persist_mailbox(path, &snap) {
-                    warn!(error = %e, "mailbox: periodic snapshot failed");
-                }
+            report_tallies(tallies);
+            if let Some(path) = store_path.clone() {
+                persist_in_background(Arc::clone(&handle), path, "periodic").await;
             }
         }
     });
@@ -459,6 +739,7 @@ fn build_gossip(
     gossip_seeds: Vec<String>,
     gossip_caps: &str,
     interval_secs: u64,
+    next_hops: Arc<NextHops>,
 ) -> std::io::Result<Option<crypto_gotham_relay::GossipService>> {
     if !enabled {
         return Ok(None);
@@ -519,7 +800,8 @@ fn build_gossip(
     let set = Arc::new(set);
     let roster = Arc::new(Mutex::new(Roster::new()));
     let node = crypto_gotham_relay::GossipNode::new(cfg, Arc::clone(&roster), Arc::clone(&set))
-        .map_err(|e| io_err(format!("gossip node: {e}")))?;
+        .map_err(|e| io_err(format!("gossip node: {e}")))?
+        .with_next_hops(next_hops);
     let service = node.service();
     crypto_gotham_relay::spawn_gossip_loop(
         Arc::new(node),
@@ -765,7 +1047,9 @@ async fn run_doctor(pk_hex: &str, authorities: &[String], quorum: usize) -> i32 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     let cli = Cli::parse();
-    init_logging(&cli.log);
+    if !matches!(cli.cmd, Cmd::RendezvousPoint { .. }) {
+        init_logging(&cli.log);
+    }
 
     match cli.cmd {
         Cmd::Keygen { key_file } => {
@@ -805,6 +1089,26 @@ async fn main() -> std::io::Result<()> {
             let code = run_doctor(&pk_hex, &authorities, quorum).await;
             std::process::exit(code);
         }
+        Cmd::RendezvousPoint { authority, quorum } => {
+            let parsed: Result<Vec<_>, _> = authority
+                .iter()
+                .map(|spec| crypto_gotham_relay::rendezvous_point::parse_pinned(spec))
+                .collect();
+            let picked = match parsed {
+                Ok(pinned) => crypto_gotham_relay::rendezvous_point::pick(&pinned, quorum).await,
+                Err(e) => Err(e),
+            };
+            match picked {
+                Ok(point) => {
+                    println!("{} {}", point.kem_pubkey_hex, point.addr);
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("rendezvous-point: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Cmd::Run {
             key_file,
             listen_port,
@@ -816,18 +1120,27 @@ async fn main() -> std::io::Result<()> {
             strict_header_v3,
             max_pps,
             max_bytes_per_day,
+            max_connections,
+            max_connections_per_source,
+            max_connections_per_site,
             authority_url,
             extra_authority_url,
             advertise_addr,
             no_upnp,
             enroll_token,
+            enroll_token_file,
             tier,
             country,
             operator,
             heartbeat_secs,
             mailbox,
             mailbox_store,
+            mailbox_max_bytes,
+            mailbox_max_messages,
+            mailbox_max_mailboxes,
             allow_unauthenticated_mailbox_fetch,
+            refuse_unstamped_surb_fetch,
+            allow_private_next_hops,
             gossip,
             advert_key,
             admission_cert,
@@ -841,6 +1154,18 @@ async fn main() -> std::io::Result<()> {
             authority_pop_key,
         } => {
             let sk = read_key_file(&key_file)?;
+            let enroll_token = match enroll_token_file {
+                Some(path) => {
+                    if enroll_token.is_some() {
+                        warn!(
+                            "both --enroll-token-file and --enroll-token (or GOTHAM_ENROLL_TOKEN) \
+                             are set: the file is used"
+                        );
+                    }
+                    Some(read_enroll_token_file(&path)?)
+                }
+                None => enroll_token,
+            };
             let advertise_for_gossip = advertise_addr.clone();
             let mut relay = Relay::new(
                 sk,
@@ -851,7 +1176,7 @@ async fn main() -> std::io::Result<()> {
             .with_rate_limit(max_pps, max_bytes_per_day);
             if strict_header_v3 {
                 relay = relay.strict_header_v3();
-                info!("strict header v3: refusing v2 headers (F-01 tagging channel closed)");
+                info!("strict header v3: refusing v2 headers (the v2 tagging channel is closed)");
             }
             if let Some(path) = replay_cache_path.clone() {
                 relay = relay.with_replay_persistence(path);
@@ -868,7 +1193,10 @@ async fn main() -> std::io::Result<()> {
                 .as_deref()
                 .and_then(|h| hex::decode(h).ok())
                 .and_then(|v| <[u8; 32]>::try_from(v).ok());
+            let rendezvous_queriers =
+                crypto_gotham_relay::transport::querier_keys(authority_pop_pk);
 
+            let mut advertised: Option<SocketAddr> = None;
             if let Some(url) = authority_url {
                 let advertise = if rendezvous_key.is_some() {
                     String::new()
@@ -908,6 +1236,7 @@ async fn main() -> std::io::Result<()> {
                         }
                     }
                 };
+                advertised = advertise.parse().ok();
                 let tier = crypto_gotham_relay::enroll_client::parse_tier(&tier)
                     .map_err(std::io::Error::other)?;
                 let cfg = crypto_gotham_relay::enroll_client::EnrollConfig {
@@ -925,6 +1254,7 @@ async fn main() -> std::io::Result<()> {
                     mailbox,
                     relay_sk: sk,
                     authority_pop_pk,
+                    pop_key_sink: rendezvous_capable.then(|| rendezvous_queriers.clone()),
                 };
                 info!("auto-enrollment enabled — announcing to directory authority");
                 let watch_urls: Vec<String> = std::iter::once(cfg.authority_url.clone())
@@ -952,7 +1282,22 @@ async fn main() -> std::io::Result<()> {
             info!("identity public key: {pk_hex}");
 
             let mailbox_handle = if mailbox {
-                let store = load_mailbox(mailbox_store.as_ref());
+                let ram = total_ram_bytes();
+                let policy = mailbox_policy(
+                    mailbox_max_bytes,
+                    mailbox_max_messages,
+                    mailbox_max_mailboxes,
+                    ram,
+                );
+                info!(
+                    max_bytes = policy.max_total_bytes,
+                    max_messages = policy.max_total_msgs,
+                    max_mailboxes = policy.max_mailboxes,
+                    max_bytes_per_source = policy.max_bytes_per_source,
+                    machine_memory = ram,
+                    "mailbox ceilings"
+                );
+                let store = load_mailbox(mailbox_store.as_ref(), policy);
                 let handle = Arc::new(Mutex::new(store));
                 spawn_mailbox_maintenance(Arc::clone(&handle), mailbox_store.clone());
                 crypto_gotham_relay::set_allow_unauthenticated_mailbox_fetch(
@@ -965,11 +1310,35 @@ async fn main() -> std::io::Result<()> {
                          Drop this flag once clients have updated."
                     );
                 }
-                info!(persist = mailbox_store.is_some(), "mailbox hosting enabled");
+                info!(
+                    persist = mailbox_store.is_some(),
+                    refuse_unstamped_surb_fetch, "mailbox hosting enabled"
+                );
                 Some(handle)
             } else {
                 None
             };
+
+            let next_hops = Arc::new(if allow_private_next_hops {
+                warn!(
+                    "--allow-private-next-hops is SET: whoever builds a packet can make this \
+                     relay connect to loopback, private and link-local addresses, including this \
+                     host and its cloud metadata service. For local test networks only."
+                );
+                NextHops::any_unicast()
+            } else {
+                NextHops::public_only()
+            });
+            for own in advertise_for_gossip.iter().filter_map(|a| a.parse().ok()) {
+                next_hops.add_own(own);
+            }
+            if let Ok(listen) = parse_listen_addr(&listen_host, listen_port) {
+                next_hops.add_own(listen);
+            }
+            if let Some(own) = advertised {
+                next_hops.add_own(own);
+            }
+            spawn_refusal_report(&next_hops, REFUSAL_REPORT_EVERY);
 
             let gossip_service = build_gossip(
                 gossip,
@@ -982,11 +1351,19 @@ async fn main() -> std::io::Result<()> {
                 gossip_seeds,
                 &gossip_caps,
                 gossip_interval_secs,
+                Arc::clone(&next_hops),
             )?;
 
             let mailbox_delivery = mailbox_handle
                 .as_ref()
-                .map(|mb| crypto_gotham_relay::make_mailbox_service_handler(sk, Arc::clone(mb)))
+                .map(|mb| {
+                    crypto_gotham_relay::make_mailbox_service_handler_within(
+                        sk,
+                        Arc::clone(mb),
+                        refuse_unstamped_surb_fetch,
+                        Arc::clone(&next_hops),
+                    )
+                })
                 .transpose()
                 .map_err(std::io::Error::other)?;
 
@@ -1020,19 +1397,32 @@ async fn main() -> std::io::Result<()> {
                 };
 
             let listen_addr = parse_listen_addr(&listen_host, listen_port)?;
+            let static_key = crypto_gotham_relay::StaticKey::new(&sk);
 
             tokio::select! {
                 res = async {
                     if let Some((r_addr, r_pk)) = rendezvous_dial {
                         crypto_gotham_relay::transport::run_rendezvous_relay_shared(
-                            r_addr, r_pk, sk, Arc::clone(&relay), mailbox_delivery,
+                            r_addr, r_pk, static_key, Arc::clone(&relay), mailbox_delivery,
+                            Arc::clone(&next_hops),
                         )
                         .await
                     } else {
                         info!(%listen_addr, "binding QUIC listener");
-                        crypto_gotham_relay::run_relay_listener_with_services_shared(
-                            listen_addr, sk, Arc::clone(&relay), mailbox_delivery,
-                            mailbox_handle.clone(), gossip_service, authority_pop_pk,
+                        crypto_gotham_relay::transport::run_relay_listener_with_limits(
+                            listen_addr, static_key, Arc::clone(&relay),
+                            crypto_gotham_relay::transport::RelayServices {
+                                delivery: mailbox_delivery,
+                                mailbox: mailbox_handle.clone(),
+                                gossip: gossip_service,
+                                rendezvous_queriers: Some(rendezvous_queriers),
+                                next_hops: Arc::clone(&next_hops),
+                            },
+                            serve_limits(
+                                max_connections,
+                                max_connections_per_source,
+                                max_connections_per_site,
+                            ),
                         )
                         .await
                     }
@@ -1047,10 +1437,7 @@ async fn main() -> std::io::Result<()> {
             }
 
             if let (Some(handle), Some(path)) = (&mailbox_handle, &mailbox_store) {
-                let snap = handle.lock().await.snapshot();
-                if let Err(e) = persist_mailbox(path, &snap) {
-                    warn!(?e, "failed to persist mailbox on shutdown");
-                }
+                persist_in_background(Arc::clone(handle), path.clone(), "on shutdown").await;
             }
 
             match relay.lock().await.persist_replay() {
@@ -1180,6 +1567,60 @@ fn read_ed25519_seed(path: &PathBuf) -> std::io::Result<[u8; 32]> {
 mod tests {
     use super::*;
 
+    fn help_texts(command: &clap::Command) -> Vec<String> {
+        let mut texts: Vec<String> = [command.get_about(), command.get_long_about()]
+            .into_iter()
+            .chain(
+                command
+                    .get_arguments()
+                    .flat_map(|a| [a.get_help(), a.get_long_help()]),
+            )
+            .flatten()
+            .map(ToString::to_string)
+            .collect();
+        for sub in command.get_subcommands() {
+            texts.extend(help_texts(sub));
+        }
+        texts
+    }
+
+    fn naming_an_old_product(texts: Vec<String>) -> Vec<String> {
+        texts
+            .into_iter()
+            .filter(|text| {
+                text.replace("Gotham-Enroll-MAC", "")
+                    .split_whitespace()
+                    .filter(|token| !token.contains("LicenseRef-"))
+                    .flat_map(|token| token.split(|c: char| !c.is_ascii_alphanumeric()))
+                    .any(|word| word == "Gotham" || word == "Crypto")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_help_names_the_amon_network_and_the_app_that_trusts_its_directory() {
+        use clap::CommandFactory as _;
+        let cli = Cli::command();
+        assert_eq!(
+            cli.get_about().map(ToString::to_string).as_deref(),
+            Some("Amon network relay")
+        );
+        let sign = cli
+            .find_subcommand("sign-directory")
+            .and_then(|c| c.get_about())
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        assert!(
+            sign.ends_with("a `gotham-bootstrap.json` that each Amon Messenger app trusts"),
+            "{sign}"
+        );
+        let old = naming_an_old_product(help_texts(&cli));
+        assert!(
+            old.is_empty(),
+            "the help still names Gotham or Crypto: {old:?}"
+        );
+    }
+
     #[test]
     fn listen_addr_accepts_v4_v6_and_all_interfaces() {
         let v4 = parse_listen_addr("203.0.113.7", 443).unwrap();
@@ -1197,5 +1638,372 @@ mod tests {
     fn listen_addr_rejects_hostnames() {
         assert!(parse_listen_addr("relay.example.com", 443).is_err());
         assert!(parse_listen_addr("", 443).is_err());
+    }
+
+    fn run_limits(extra: &[&str]) -> crypto_gotham_relay::limits::ServeLimits {
+        let mut argv = vec!["gotham-relay", "run", "--key-file", "k"];
+        argv.extend_from_slice(extra);
+        match Cli::try_parse_from(argv).unwrap().cmd {
+            Cmd::Run {
+                max_connections,
+                max_connections_per_source,
+                max_connections_per_site,
+                ..
+            } => serve_limits(
+                max_connections,
+                max_connections_per_source,
+                max_connections_per_site,
+            ),
+            _ => unreachable!("`run` parses to Cmd::Run"),
+        }
+    }
+
+    #[test]
+    fn the_connection_caps_default_to_what_every_relay_has_run_with() {
+        assert_eq!(
+            run_limits(&[]),
+            crypto_gotham_relay::limits::ServeLimits::default()
+        );
+    }
+
+    #[test]
+    fn an_operator_can_raise_the_connection_caps_for_a_large_shared_address() {
+        let limits = run_limits(&[
+            "--max-connections",
+            "20000",
+            "--max-connections-per-source",
+            "900",
+            "--max-connections-per-site",
+            "1800",
+        ]);
+        assert_eq!(limits.max_connections, 20_000);
+        assert_eq!(limits.max_per_source, 900);
+        assert_eq!(limits.max_per_site, 1800);
+        assert_eq!(
+            limits.max_handshakes,
+            crypto_gotham_relay::limits::ServeLimits::default().max_handshakes
+        );
+    }
+
+    #[test]
+    fn a_connection_cap_of_zero_is_refused_at_the_command_line() {
+        for flag in [
+            "--max-connections",
+            "--max-connections-per-source",
+            "--max-connections-per-site",
+        ] {
+            assert!(
+                Cli::try_parse_from(["gotham-relay", "run", "--key-file", "k", flag, "0"]).is_err(),
+                "{flag} 0 would close every connection"
+            );
+        }
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn the_mailbox_is_sized_from_the_machines_memory_and_never_beyond_what_it_has_always_been() {
+        assert_eq!(default_mailbox_bytes(None), DEFAULT_STORE_BYTES);
+        assert_eq!(
+            default_mailbox_bytes(Some(6 * 1024 * MIB)),
+            DEFAULT_STORE_BYTES
+        );
+        assert_eq!(default_mailbox_bytes(Some(u64::MAX)), DEFAULT_STORE_BYTES);
+        assert_eq!(default_mailbox_bytes(Some(1024 * MIB)), 128 * MIB as usize);
+        assert_eq!(default_mailbox_bytes(Some(512 * MIB)), 64 * MIB as usize);
+        assert_eq!(
+            default_mailbox_bytes(Some(64 * MIB)),
+            32 * MIB as usize,
+            "a store smaller than 32 MiB would not hold a file in transit"
+        );
+    }
+
+    #[test]
+    fn the_machines_memory_is_read_from_the_kernels_listing() {
+        assert_eq!(
+            parse_meminfo_total("MemTotal:       16384000 kB\nMemFree:  100 kB\n"),
+            Some(16_384_000 * 1024)
+        );
+        assert_eq!(parse_meminfo_total("MemFree: 100 kB\n"), None);
+        assert_eq!(parse_meminfo_total("MemTotal: lots\n"), None);
+        assert_eq!(parse_meminfo_total(""), None);
+    }
+
+    #[test]
+    fn an_operators_ceiling_beats_the_memory_default_and_every_other_ceiling_follows() {
+        let ram = Some(1024 * MIB);
+        let by_memory = mailbox_policy(None, None, None, ram);
+        assert_eq!(by_memory.max_total_bytes, 128 * MIB as usize);
+        assert!(by_memory.max_total_msgs < MailboxPolicy::default().max_total_msgs);
+        assert!(by_memory.max_bytes_per_source * 8 <= by_memory.max_total_bytes);
+
+        let by_operator = mailbox_policy(Some(2048 * MIB), None, None, ram);
+        assert_eq!(by_operator.max_total_bytes, 2048 * MIB as usize);
+
+        let fine = mailbox_policy(None, Some(5000), Some(300), ram);
+        assert_eq!(fine.max_total_bytes, 128 * MIB as usize);
+        assert_eq!(fine.max_total_msgs, 5000);
+        assert_eq!(fine.max_mailboxes, 300);
+        assert_eq!(fine.max_entries_per_source, 62);
+    }
+
+    fn run_mailbox_ceilings(extra: &[&str]) -> Result<[Option<u64>; 3], clap::Error> {
+        let mut argv = vec!["gotham-relay", "run", "--key-file", "k"];
+        argv.extend_from_slice(extra);
+        match Cli::try_parse_from(argv)?.cmd {
+            Cmd::Run {
+                mailbox_max_bytes,
+                mailbox_max_messages,
+                mailbox_max_mailboxes,
+                ..
+            } => Ok([
+                mailbox_max_bytes,
+                mailbox_max_messages,
+                mailbox_max_mailboxes,
+            ]),
+            _ => unreachable!("`run` parses to Cmd::Run"),
+        }
+    }
+
+    #[test]
+    fn the_mailbox_ceilings_are_set_at_the_command_line() {
+        assert_eq!(run_mailbox_ceilings(&[]).unwrap(), [None, None, None]);
+        assert_eq!(
+            run_mailbox_ceilings(&[
+                "--mailbox-max-bytes",
+                "134217728",
+                "--mailbox-max-messages",
+                "1000",
+                "--mailbox-max-mailboxes",
+                "50",
+            ])
+            .unwrap(),
+            [Some(134_217_728), Some(1000), Some(50)]
+        );
+        for refused in [
+            ["--mailbox-max-bytes", "1000"],
+            ["--mailbox-max-messages", "0"],
+            ["--mailbox-max-mailboxes", "0"],
+        ] {
+            assert!(run_mailbox_ceilings(&refused).is_err(), "{refused:?}");
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "gotham-relay-{name}-{}.msgpack",
+            std::process::id()
+        ))
+    }
+
+    fn mailbox_with_mail(mailboxes: u8, per_mailbox: u8) -> Mailbox {
+        let mut mb = Mailbox::with_defaults();
+        let now = now_unix();
+        for n in 0..mailboxes {
+            for k in 0..per_mailbox {
+                let len = crypto_gotham::sealed::MIN_ENVELOPE_LEN + usize::from(k);
+                mb.deposit([n; 32], vec![0x80 | n; len], now, 3600 * (u64::from(k) + 1))
+                    .unwrap();
+            }
+        }
+        mb
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_mailbox_written_to_disk_is_the_file_every_release_has_written_and_reads_back() {
+        let path = scratch("roundtrip");
+        let mb = mailbox_with_mail(30, 3);
+        let expected = rmp_serde::to_vec_named(&mb.snapshot()).unwrap();
+        let handle = Arc::new(Mutex::new(mb));
+        persist_in_background(Arc::clone(&handle), path.clone(), "test").await;
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        assert!(!temporary_snapshot(&path).exists());
+
+        let back = load_mailbox(Some(&path), MailboxPolicy::default());
+        assert_eq!(back.total(), 90);
+        assert_eq!(back.mailbox_count(), 30);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_snapshot_is_written_while_the_mailbox_keeps_taking_deposits() {
+        let path = scratch("concurrent");
+        let handle = Arc::new(Mutex::new(mailbox_with_mail(200, 20)));
+        let writer = {
+            let (handle, path) = (Arc::clone(&handle), path.clone());
+            tokio::task::spawn_blocking(move || persist_mailbox(&path, &handle))
+        };
+        let now = now_unix();
+        for n in 0..200u32 {
+            let mut id = [0xEE; 32];
+            id[..4].copy_from_slice(&n.to_le_bytes());
+            handle
+                .lock()
+                .await
+                .deposit(
+                    id,
+                    vec![7; crypto_gotham::sealed::MIN_ENVELOPE_LEN],
+                    now,
+                    3600,
+                )
+                .unwrap();
+            tokio::task::yield_now().await;
+        }
+        writer.await.unwrap().unwrap();
+        let back = load_mailbox(Some(&path), MailboxPolicy::default());
+        assert!(back.total() >= 4000, "{}", back.total());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_snapshot_taken_at_shutdown_never_meets_the_periodic_one_in_the_same_file() {
+        let path = scratch("two-writers");
+        let handle = Arc::new(Mutex::new(mailbox_with_mail(200, 20)));
+        let writers: Vec<_> = ["periodic", "on shutdown"]
+            .into_iter()
+            .map(|when| {
+                let (handle, path) = (Arc::clone(&handle), path.clone());
+                std::thread::spawn(move || {
+                    for n in 0..30 {
+                        persist_mailbox(&path, &handle)
+                            .unwrap_or_else(|e| panic!("{when} snapshot {n}: {e}"));
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer
+                .join()
+                .expect("a relay stopped during its periodic snapshot keeps the waiting mail");
+        }
+        assert_eq!(
+            load_mailbox(Some(&path), MailboxPolicy::default()).total(),
+            4000
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_mailbox_and_the_replay_cache_never_write_through_the_same_temporary_file() {
+        let state = Path::new("/var/lib/gotham-relay-mix");
+        for (store, replay) in [
+            ("mailbox.bin", "replay.bin"),
+            ("relay.mailbox", "relay.replay"),
+            ("mailbox", "mailbox.replay"),
+        ] {
+            let (store, replay) = (state.join(store), state.join(replay));
+            assert_ne!(
+                temporary_snapshot(&store),
+                crypto_gotham_relay::replay::persist::temporary_path(&replay)
+            );
+            assert_ne!(set_aside_as(&store, "corrupt"), store);
+        }
+    }
+
+    #[test]
+    fn a_snapshot_written_under_larger_ceilings_is_cut_to_the_ones_this_relay_runs_with() {
+        let path = scratch("cut");
+        let handle = Mutex::new(mailbox_with_mail(30, 3));
+        persist_mailbox(&path, &handle).unwrap();
+        let small = MailboxPolicy::sized(MailboxLimits {
+            bytes: 1 << 30,
+            messages: 40,
+            mailboxes: 15,
+        });
+        let back = load_mailbox(Some(&path), small);
+        assert!(back.total() <= 40 && back.mailbox_count() <= 15);
+        assert!(back.total() > 0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_snapshot_that_cannot_be_decoded_is_kept_aside_and_never_written_over() {
+        let path = scratch("corrupt");
+        let aside = set_aside_as(&path, "corrupt");
+        let _ = std::fs::remove_file(&aside);
+        std::fs::write(&path, b"\xc1 not a snapshot").unwrap();
+        let mb = load_mailbox(Some(&path), MailboxPolicy::default());
+        assert_eq!(mb.total(), 0);
+        assert!(!path.exists(), "the next snapshot must not overwrite it");
+        assert_eq!(std::fs::read(&aside).unwrap(), b"\xc1 not a snapshot");
+        let _ = std::fs::remove_file(&aside);
+    }
+
+    #[test]
+    fn a_snapshot_that_cannot_be_written_leaves_nothing_behind() {
+        let path = std::env::temp_dir()
+            .join(format!("gotham-relay-no-such-dir-{}", std::process::id()))
+            .join("mailbox.msgpack");
+        let handle = Mutex::new(mailbox_with_mail(3, 3));
+        assert!(persist_mailbox(&path, &handle).is_err());
+        assert!(!path.exists() && !temporary_snapshot(&path).exists());
+    }
+
+    #[test]
+    fn a_mailbox_host_without_its_snapshot_serves_no_fetch_issued_before_it_started() {
+        let missing = std::env::temp_dir().join(format!(
+            "gotham-relay-no-mailbox-store-{}.msgpack",
+            std::process::id()
+        ));
+        for path in [None, Some(&missing)] {
+            let mut mb = load_mailbox(path, MailboxPolicy::default());
+            let now = now_unix();
+            assert_eq!(
+                mb.admit_surb_fetch(
+                    &[1u8; 32],
+                    &[2u8; 32],
+                    crypto_gotham::mailbox::surb_issue_minute(now),
+                    now
+                ),
+                Err(crypto_gotham::mailbox::SurbFetchRefusal::Replayed),
+                "{path:?}: a fetch the previous run may have served is refused after a restart"
+            );
+        }
+    }
+
+    #[test]
+    fn the_enrollment_token_can_come_from_a_file_the_service_alone_reads() {
+        for args in [
+            &["--enroll-token-file", "enroll.token"][..],
+            &[
+                "--enroll-token-file",
+                "enroll.token",
+                "--enroll-token",
+                "inline",
+            ][..],
+        ] {
+            let mut argv = vec!["gotham-relay", "run", "--key-file", "relay.key"];
+            argv.extend_from_slice(args);
+            let parsed = Cli::try_parse_from(argv);
+            assert!(
+                parsed.is_ok(),
+                "a token left in the environment must not stop the relay: {:?}",
+                parsed.err()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_token_file_every_local_user_can_read_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("gotham-token-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("enroll.token");
+        std::fs::write(&path, "  tok-0123456789abcdef0123456789abcdef  \nignored\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(
+            read_enroll_token_file(&path).unwrap(),
+            "tok-0123456789abcdef0123456789abcdef"
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            read_enroll_token_file(&path).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&path, "\n").unwrap();
+        assert!(read_enroll_token_file(&path).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
