@@ -12,23 +12,29 @@ at the end.
 
 ## First, the thing most complaints get wrong
 
-Amon network relays do **not** connect to the open internet on behalf of users.
-Not even the tier called `exit`.
+Amon network relays do **not** browse the web, download files, send mail or act
+as a proxy for users. Not even the tier called `exit`.
 
 A Tor exit node fetches web pages, sends mail, and opens connections to
 third-party services, which is why its IP shows up in other people's abuse logs.
 An Amon network `exit` relay is the last hop *inside the network*: it hands the
 packet to another participant's mailbox and stops there.
 
-So if you receive a complaint saying your server attacked a host, scanned a
-network, sent spam, or downloaded something, **your relay did not do that**. Either
-the complaint is misattributed, or something else on your machine is
-compromised. Check the second possibility seriously before replying.
+So a complaint about spam, a download, a login attempt or a web request
+describes something **the relay has no function to do**. Either the complaint is
+misattributed, or something else on your machine is compromised. Check the
+second possibility seriously before replying.
+
+**One case needs more care.** A relay does open UDP connections of its own, to
+pass packets on to the next relay. If a complaint shows UDP traffic that left
+your server from the relay itself towards a machine that is not a relay, do not
+answer that this is impossible. Stop the relay, keep its journal, and write to
+us: that would be a defect on our side, and we want to fix it.
 
 ## What you can truthfully say
 
 - The service forwards fixed-size encrypted packets between nodes of a privacy
-  network. It does not originate connections to third-party services.
+  network. It has no function to browse the web, send mail or act as a proxy.
 - You cannot read the traffic. It is end-to-end encrypted between users under
   keys the relay never holds.
 - You do not keep a log of source addresses. See
@@ -50,11 +56,10 @@ for you than an inconvenient truth.
 > messaging network. The service forwards fixed-size encrypted packets between
 > nodes of that network.
 >
-> It does not open connections to third-party services on behalf of users, and
-> it does not act as a proxy or VPN exit to the public internet. It therefore
-> cannot be the origin of the activity described in your notice. I would be glad
-> to see the timestamps and destination addresses you have, so I can check
-> whether my host has been compromised by something unrelated.
+> It does not browse the web or send mail for its users, and it does not act as
+> a proxy or VPN exit to the public internet. Could you send me the timestamps,
+> the destination addresses, the protocol and the ports you have? I will check
+> both the relay and the rest of my server, and tell you what I find.
 >
 > The relay software is open source (AGPL-3.0) and its logging behaviour is
 > documented here: <link to LOGGING-POLICY.md>. I do not retain source IP
@@ -148,7 +153,7 @@ someone asks what recourse a victim has: the answer is no longer "nothing".
 
 ---
 
-*Last reviewed 2026-09-12. If a claim here no longer matches the code, open an
-issue: an inaccurate FAQ is worse than none. This review corrected the mailbox
-retention figure — the ceiling is 30 days, not 7 — and added the recourse now
-available to users.*
+*Last reviewed 2026-12-22. If a claim here no longer matches the code, open an
+issue: an inaccurate FAQ is worse than none. This review removed two sentences
+that were too absolute about what a relay can never send, and says what to do if
+a complaint points at the relay itself.*
