@@ -207,6 +207,9 @@ fork it into something else is not an anonymity network.
 
 See [`LICENSE`](LICENSE). For commercial terms, mail the address above.
 
+The third-party software that the relay and the authority 0.12.3 include is listed,
+with its licences, in [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
+
 ## What is *not* in this repository
 
 **Amon Messenger** — the messenger client, its X3DH and Double Ratchet
