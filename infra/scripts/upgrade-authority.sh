@@ -337,6 +337,35 @@ restart_authority() {
     systemctl is-active --quiet $UNIT && echo '      active' || { echo '      FAILED TO START:'; sudo journalctl --namespace='*' -u $UNIT -n 15 --no-pager; exit 1; }"
 }
 
+relay_count() {
+  local listed attested
+  listed="$(curl -fsS -m 10 "http://$1:8443/directory" 2>/dev/null \
+    | python3 -c 'import json, sys; print(len(json.load(sys.stdin)["doc"]["relays"]))' 2>/dev/null || echo 0)"
+  attested="$(curl -fsS -m 10 "http://$1:8443/admissions" 2>/dev/null \
+    | python3 -c 'import json, sys; print(len(json.load(sys.stdin)))' 2>/dev/null || echo 0)"
+  echo "$(( listed < attested ? listed : attested ))"
+}
+
+most_relays() {
+  local host count most=0
+  for host in "$@"; do
+    count="$(relay_count "$host")"
+    (( count <= most )) || most="$count"
+  done
+  echo "$most"
+}
+
+wait_for_relays() {
+  waited=0
+  now="$(relay_count "$1")"
+  while (( now < $2 && waited < 330 )); do
+    sleep 10
+    waited=$((waited + 10))
+    now="$(relay_count "$1")"
+  done
+  (( now >= $2 ))
+}
+
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 
 if [[ "$ROLLBACK" == "1" ]]; then
@@ -483,12 +512,15 @@ if [[ "$PREFLIGHT_ONLY" == "1" ]]; then
   exit 0
 fi
 
-relay_count() {
-  curl -fsS -m 10 "http://$1:8443/directory" 2>/dev/null \
-    | python3 -c 'import json, sys; print(len(json.load(sys.stdin)["doc"]["relays"]))' 2>/dev/null || echo 0
+too_few() {
+  echo "      only $now of $1 relays have announced themselves again after ${waited} s."
+  echo "      Stopping here so that two authorities never miss the same relay at once."
+  echo "      Run the script again once it has recovered; hosts already on $TAG are skipped."
+  exit 1
 }
 
 echo "[3/4] Installing, one authority at a time, each one back to its full relay list before the next…"
+full="$(most_relays "${HOSTS[@]}")"
 for host in "${HOSTS[@]}"; do
   echo "    ── $host"
   turn_on=0
@@ -502,6 +534,7 @@ for host in "${HOSTS[@]}"; do
     && ssh_ "$host" "sudo bash -s -- check $TAG $UNIT" < "$LIMITS" \
     && dtls_ "$host" check; then
     echo "      already on $TAG, skipped"
+    wait_for_relays "$host" "$full" || too_few "$full"
     continue
   fi
   before="$(relay_count "$host")"
@@ -536,19 +569,7 @@ for host in "${HOSTS[@]}"; do
     restart_authority "$host" || { echo "      roll back with ROLLBACK=1"; exit 1; }
   fi
   ssh_ "$host" "curl -fsS -m 5 http://127.0.0.1:8443/health >/dev/null 2>&1 && echo '      /health ok' || echo '      /health did not answer on 127.0.0.1:8443'"
-  waited=0
-  now="$(relay_count "$host")"
-  while (( now < before && waited < 330 )); do
-    sleep 10
-    waited=$((waited + 10))
-    now="$(relay_count "$host")"
-  done
-  if (( now < before )); then
-    echo "      only $now of $before relays have announced themselves again after ${waited} s."
-    echo "      Stopping here so that two authorities never miss the same relay at once."
-    echo "      Run the script again once it has recovered; hosts already on $TAG are skipped."
-    exit 1
-  fi
+  wait_for_relays "$host" "$before" || too_few "$before"
   echo "      back to $now relays after ${waited} s"
 done
 
