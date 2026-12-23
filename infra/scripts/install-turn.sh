@@ -94,10 +94,8 @@ ${MIN_PORT}-${MAX_PORT} (${RELAY_PORTS} ports), is filled from ${NETWORKS_TO_FIL
 relay-only call fails. Widen the range so that it takes at least ${MIN_NETWORKS_TO_FILL}:
   1. in the cloud firewall (security list or security group), allow inbound
      UDP 49152-65535 from anywhere;
-  2. on this host: sudo ufw allow 49152:65535/udp
-     (no ufw: sudo iptables -I INPUT -p udp --dport 49152:65535 -j ACCEPT,
-     then save the rules, e.g. sudo netfilter-persistent save);
-  3. re-run: sudo MIN_PORT=49152 MAX_PORT=65535 $0
+  2. re-run: sudo MIN_PORT=49152 MAX_PORT=65535 $0
+     It opens the range on this host, in ufw or in iptables.
 The new range holds the old one, so calls keep working during the change.
 To install this range anyway, set TURN_ALLOW_SMALL_RANGE=1.
 EOF
@@ -436,16 +434,16 @@ if command -v ufw >/dev/null 2>&1; then
   ufw allow "${MIN_PORT}:${MAX_PORT}/udp" comment 'gotham-turn-relay' >/dev/null 2>&1 || true
 fi
 
-open_dtls_in_iptables() {
-  local rules=/etc/iptables/rules.v4 new
-  local rule=(-p udp -m udp --dport "${DTLS_PORT}" -m comment --comment amon-turn-dtls -j ACCEPT)
+open_in_iptables() {
+  local ports="$1" rules=/etc/iptables/rules.v4 new
+  local rule=(-p udp -m udp --dport "${ports}" -m comment --comment "$2" -j ACCEPT)
   command -v iptables >/dev/null 2>&1 || return 0
   if command -v ufw >/dev/null 2>&1 && grep -q '^Status: active' <<<"$(ufw status)"; then
     return 0
   fi
   grep -qE -- '^(-P INPUT DROP|-A INPUT .*-j (REJECT|DROP))' <<<"$(iptables -S INPUT 2>/dev/null)" || return 0
   iptables -C INPUT "${rule[@]}" 2>/dev/null || iptables -I INPUT "${rule[@]}"
-  if [[ -f "${rules}" ]] && ! grep -q amon-turn-dtls "${rules}"; then
+  if [[ -f "${rules}" ]] && ! grep -qF -- "-A INPUT ${rule[*]}" "${rules}"; then
     new="$(mktemp)"
     awk -v add="-A INPUT ${rule[*]}" '
       /^\*/ { filter = ($0 == "*filter") }
@@ -454,9 +452,10 @@ open_dtls_in_iptables() {
     cat "${new}" > "${rules}"
     rm -f "${new}"
   fi
-  echo "▸ iptables: UDP ${DTLS_PORT} opened."
+  echo "▸ iptables: UDP ${ports} opened."
 }
-open_dtls_in_iptables
+open_in_iptables "${DTLS_PORT}" amon-turn-dtls
+open_in_iptables "${MIN_PORT}:${MAX_PORT}" amon-turn-relay
 
 if [[ "${#PEERS[@]}" -eq 0 ]]; then
   cat <<EOF
