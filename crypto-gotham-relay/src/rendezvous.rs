@@ -2,10 +2,11 @@
 // Copyright (C) 2026 0x9Angel.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crypto_gotham::source::SourceKey;
 use quinn::Connection;
 use snow::TransportState;
 use tokio::sync::{mpsc, Mutex};
@@ -52,10 +53,25 @@ impl RendezvousTunnel {
 
 pub const MAX_TUNNELS: usize = 512;
 
-const MAX_TUNNELS_PER_IP: usize = 8;
+const MAX_TUNNELS_PER_SOURCE: usize = 8;
 
-fn may_admit(total: usize, same_ip: usize, is_refresh: bool) -> bool {
-    is_refresh || (total < MAX_TUNNELS && same_ip < MAX_TUNNELS_PER_IP)
+const MAX_TUNNELS_PER_SITE: usize = 16;
+
+fn may_admit(held: impl ExactSizeIterator<Item = IpAddr>, ip: IpAddr, is_refresh: bool) -> bool {
+    if is_refresh {
+        return true;
+    }
+    if held.len() >= MAX_TUNNELS {
+        return false;
+    }
+    let source = SourceKey::of(ip);
+    let site = source.site();
+    let (mut from_source, mut from_site) = (0, 0);
+    for other in held.map(SourceKey::of) {
+        from_source += usize::from(other == source);
+        from_site += usize::from(site.is_some() && other.site() == site);
+    }
+    from_source < MAX_TUNNELS_PER_SOURCE && from_site < MAX_TUNNELS_PER_SITE
 }
 
 #[derive(Clone)]
@@ -87,8 +103,7 @@ impl RendezvousTable {
     async fn register(&self, tunnel: Arc<RendezvousTunnel>) -> bool {
         let mut m = self.inner.lock().await;
         let is_refresh = m.contains_key(&tunnel.peer_pk);
-        let same_ip = m.values().filter(|t| t.src_ip == tunnel.src_ip).count();
-        if !may_admit(m.len(), same_ip, is_refresh) {
+        if !may_admit(m.values().map(|t| t.src_ip), tunnel.src_ip, is_refresh) {
             return false;
         }
         m.insert(tunnel.peer_pk, tunnel);
@@ -249,30 +264,74 @@ mod tests {
         (sk, pk)
     }
 
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    fn admits(held: &[IpAddr], newcomer: &str, is_refresh: bool) -> bool {
+        super::may_admit(held.iter().copied(), ip(newcomer), is_refresh)
+    }
+
+    fn many(count: usize, address: impl Fn(usize) -> String) -> Vec<IpAddr> {
+        (0..count).map(|i| ip(&address(i))).collect()
+    }
+
     #[test]
     fn may_admit_bounds_global_and_per_ip() {
-        assert!(super::may_admit(0, 0, false), "empty table admits");
-        assert!(super::may_admit(10, 3, false), "under both caps admits");
+        assert!(admits(&[], "203.0.113.9", false), "empty table admits");
+        let full = many(MAX_TUNNELS, |i| format!("10.{}.{}.1", i / 256, i % 256));
         assert!(
-            !super::may_admit(MAX_TUNNELS, 0, false),
+            !admits(&full, "203.0.113.9", false),
             "global-full rejects new"
         );
         assert!(
-            super::may_admit(MAX_TUNNELS, 0, true),
+            admits(&full, "203.0.113.9", true),
             "refresh exempt from global cap"
         );
+        let one = vec![ip("203.0.113.9"); MAX_TUNNELS_PER_SOURCE];
         assert!(
-            !super::may_admit(10, MAX_TUNNELS_PER_IP, false),
+            !admits(&one, "203.0.113.9", false),
             "per-IP-full rejects a new identity from that IP"
         );
         assert!(
-            super::may_admit(10, MAX_TUNNELS_PER_IP - 1, false),
+            !admits(&one, "::ffff:203.0.113.9", false),
+            "the mapped form of that address is that address"
+        );
+        assert!(
+            admits(&one[1..], "203.0.113.9", false),
             "under the per-IP cap still admits"
         );
         assert!(
-            super::may_admit(10, MAX_TUNNELS_PER_IP, true),
+            admits(&one, "203.0.113.10", false),
+            "another IPv4 address is another source"
+        );
+        assert!(
+            admits(&one, "203.0.113.9", true),
             "refresh exempt from per-IP cap"
         );
+    }
+
+    #[test]
+    fn may_admit_counts_an_ipv6_network_not_each_of_its_addresses() {
+        let network = many(MAX_TUNNELS_PER_SOURCE, |i| format!("2001:db8:1:1::{i:x}"));
+        assert!(
+            !admits(&network, "2001:db8:1:1::ffff", false),
+            "a fresh address in a full /64 is the same source"
+        );
+        assert!(admits(&network, "2001:db8:1:2::1", false));
+        let site = many(MAX_TUNNELS_PER_SITE, |i| {
+            format!("2001:db8:1:{:x}::1", i / MAX_TUNNELS_PER_SOURCE)
+        });
+        assert!(
+            !admits(&site, "2001:db8:1:ff::1", false),
+            "a fresh /64 of a full /48 is refused"
+        );
+        assert!(admits(&site[1..], "2001:db8:1:ff::1", false));
+        assert!(
+            admits(&site, "2001:db8:2::1", false),
+            "another /48 is admitted"
+        );
+        assert!(admits(&site, "2001:db8:1:ff::1", true));
     }
 
     #[tokio::test]

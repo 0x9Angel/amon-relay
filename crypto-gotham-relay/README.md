@@ -29,7 +29,7 @@ gotham-relay run \
     --listen-port 443 \
     --operator your-name \
     --replay-size 1000000 \
-    --replay-ttl-secs 300 \
+    --replay-ttl-secs 86400 \
     --replay-cache-path /var/lib/gotham-relay/replay.bin
 ```
 

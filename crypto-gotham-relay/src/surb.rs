@@ -876,7 +876,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_unstamped_fetch_from_a_released_app_is_still_served() {
+    async fn an_unstamped_fetch_is_still_served() {
         let mut r = ChaCha20Rng::seed_from_u64(0x0F73_0004);
         let mut bench = surb_fetch_bench(&mut r).await;
         bench.deposit(1).await;

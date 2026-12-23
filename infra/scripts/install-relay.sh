@@ -145,7 +145,8 @@ ExecStart=/opt/gotham/bin/gotham-relay run \
     --advertise-addr ${GOTHAM_ADVERTISE_ADDR} \
     --tier ${GOTHAM_TIER} \
     --replay-size 1000000 \
-    --replay-ttl-secs 300 \
+    --replay-ttl-secs 86400 \
+    --strict-header-v3 \
     --replay-cache-path /opt/gotham/state/replay.bin \
     $GOTHAM_EXTRA_ARGS
 Restart=always

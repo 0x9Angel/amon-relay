@@ -172,7 +172,7 @@ enum Cmd {
         #[arg(
             help = "TTL of replay cache entries, seconds",
             long,
-            default_value_t = 300
+            default_value_t = 86_400
         )]
         replay_ttl_secs: u64,
 
@@ -361,7 +361,7 @@ enum Cmd {
 
         #[arg(
             help = "Refuse mixnet mailbox fetches whose reply block carries no issue stamp",
-            long_help = "Refuse mixnet mailbox fetches whose reply block carries no issue stamp.\n\nA fetch sent over the mixnet hands this host a single-use reply block (SURB): the host drains the mailbox and sends the mail back along it. A relay on the forward path that kept a copy of the request can send it again later, and whatever arrived in the meantime is drained into a block the owner has already used: that mail is lost. A request whose reply block is stamped with the minute it was issued is served once, and only while the stamp lies between ten minutes behind and two minutes ahead of this host's clock; an unstamped one cannot be told apart from its replay. Apps up to 2.4.5 never stamp, and fetch over the mixnet as soon as the directory offers three-hop paths: with this flag set, those fetches go unanswered. Set it once every app you serve stamps its requests.",
+            long_help = "Refuse mixnet mailbox fetches whose reply block carries no issue stamp.\n\nA fetch sent over the mixnet hands this host a single-use reply block (SURB): the host drains the mailbox and sends the mail back along it. A request whose reply block is stamped with the minute it was issued is served once, and only while the stamp lies between ten minutes behind and two minutes ahead of this host's clock; an unstamped one cannot be told apart from its replay. Apps up to 2.4.6 never stamp, and fetch over the mixnet as soon as the directory offers three-hop paths: with this flag set, those fetches go unanswered. Set it once every app you serve stamps its requests.",
             long,
             default_value_t = false
         )]
@@ -1640,6 +1640,53 @@ mod tests {
     fn listen_addr_rejects_hostnames() {
         assert!(parse_listen_addr("relay.example.com", 443).is_err());
         assert!(parse_listen_addr("", 443).is_err());
+    }
+
+    fn replay_and_header_settings(extra: &[&str]) -> (u64, bool, bool) {
+        let mut argv = vec!["gotham-relay", "run", "--key-file", "k"];
+        argv.extend_from_slice(extra);
+        match Cli::try_parse_from(argv).unwrap().cmd {
+            Cmd::Run {
+                replay_ttl_secs,
+                strict_header_v3,
+                refuse_unstamped_surb_fetch,
+                ..
+            } => (
+                replay_ttl_secs,
+                strict_header_v3,
+                refuse_unstamped_surb_fetch,
+            ),
+            _ => unreachable!("`run` parses to Cmd::Run"),
+        }
+    }
+
+    #[test]
+    fn a_relay_started_without_a_flag_remembers_a_packet_for_a_day() {
+        assert_eq!(replay_and_header_settings(&[]), (86_400, false, false));
+    }
+
+    #[test]
+    fn the_unit_of_the_repository_keeps_a_day_of_packets_and_refuses_the_old_header() {
+        let unit = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../infra/systemd/crypto-gotham-relay.service"),
+        )
+        .unwrap();
+        let start = unit.find("gotham-relay run").unwrap();
+        let command: Vec<&str> = unit[start..]
+            .lines()
+            .map_while(|line| line.strip_suffix('\\'))
+            .flat_map(str::split_whitespace)
+            .collect();
+        let value = |flag: &str| {
+            command
+                .iter()
+                .position(|word| *word == flag)
+                .map(|at| command[at + 1])
+        };
+        let mut flags = vec!["--replay-ttl-secs", value("--replay-ttl-secs").unwrap()];
+        flags.extend(command.iter().filter(|word| **word == "--strict-header-v3"));
+        assert_eq!(replay_and_header_settings(&flags), (86_400, true, false));
     }
 
     fn run_limits(extra: &[&str]) -> crypto_gotham_relay::limits::ServeLimits {

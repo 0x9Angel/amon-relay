@@ -260,6 +260,11 @@ for entry in "${FLEET[@]}"; do
       sudo grep -q -- '--replay-cache-path' \$D || { echo '      could not add the flag — aborting'; exit 1; }
       [ \"\$(sudo grep -c -- '--replay-cache-path' \$D)\" = '1' ] || { echo '      flag added more than once — aborting'; exit 1; }
     fi
+    sudo sed -i -E 's/--replay-ttl-secs([= ])300([^0-9]|\$)/--replay-ttl-secs\\186400\\2/' \$D
+    if ! sudo grep -q -- '--strict-header-v3' \$D; then
+      sudo sed -i 's|gotham-relay run |gotham-relay run --strict-header-v3 |' \$D
+      sudo grep -q -- '--strict-header-v3' \$D || { echo '      could not add --strict-header-v3 — aborting'; exit 1; }
+    fi
     if sudo grep -q -- '--allow-unauthenticated-mailbox-fetch' \$D; then
       sudo sed -i 's/[[:space:]]*--allow-unauthenticated-mailbox-fetch//' \$D
       sudo grep -q -- '--allow-unauthenticated-mailbox-fetch' \$D && { echo '      could not remove --allow-unauthenticated-mailbox-fetch — aborting'; exit 1; }

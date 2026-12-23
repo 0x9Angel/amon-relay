@@ -402,7 +402,8 @@ $baseArgs = @(
     "run", "--key-file", "`"$Key`"",
     "--listen-host", "0.0.0.0", "--listen-port", $Port,
     "--authority-url", $AuthUrl, "--tier", $Tier, "--heartbeat-secs", "60",
-    "--replay-cache-path", "`"$(Join-Path $DataDir "replay.bin")`""
+    "--replay-cache-path", "`"$(Join-Path $DataDir "replay.bin")`"",
+    "--strict-header-v3"
 )
 if ($Mode -eq "rendezvous") {
     Write-Host "    No reachable public address - enrolling via a RENDEZVOUS point (RFC B3, works behind CGNAT/4G-5G)."

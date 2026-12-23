@@ -260,6 +260,7 @@ $ADVERTISE_XML
     <string>--tier</string><string>$TIER</string>
     <string>--heartbeat-secs</string><string>60</string>
     <string>--replay-cache-path</string><string>$STATE_DIR/replay.bin</string>
+    <string>--strict-header-v3</string>
   </array>
 $TOKEN_ENV_XML
   <key>RunAtLoad</key><true/>

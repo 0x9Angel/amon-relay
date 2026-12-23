@@ -771,11 +771,8 @@ pub fn add_querier_key(keys: &QuerierKeys, pk: [u8; 32]) {
     let mut held = keys
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if held.contains(&pk) {
+    if held.contains(&pk) || held.len() >= MAX_QUERIER_KEYS {
         return;
-    }
-    if held.len() >= MAX_QUERIER_KEYS {
-        held.remove(0);
     }
     held.push(pk);
 }
@@ -2242,9 +2239,10 @@ pub(crate) mod tests {
         let held = keys.read().unwrap();
         assert_eq!(held.len(), MAX_QUERIER_KEYS);
         assert!(
-            !held.contains(&[1u8; 32]),
-            "the oldest key goes first once the bound is reached"
+            held.contains(&[1u8; 32]),
+            "a key that arrives once the list is full pushes none out"
         );
+        assert!(!held.contains(&[MAX_QUERIER_KEYS as u8 + 5; 32]));
     }
 
     async fn spawn_relay_with_delivery(

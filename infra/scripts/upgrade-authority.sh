@@ -426,6 +426,11 @@ for host in "${HOSTS[@]}"; do
     ssh_ "$host" "/tmp/$BINARY_NAME-new --help | grep -q -- '--turn-dtls'" \
       || { echo "[!] the binary of $TAG has no --turn-dtls: run this again without GOTHAM_TURN_DTLS. Nothing has been installed on any host." >&2; exit 1; }
   fi
+  if [[ -z "$TURN_DTLS" ]] && ssh_ "$host" "/tmp/$BINARY_NAME-new --help | grep -q -- '--turn-dtls' \
+    && systemctl show -p ExecStart --value $UNIT | grep -q -- '--turn-url' \
+    && [ ! -f /etc/systemd/system/$UNIT.service.d/turn-dtls.conf ]"; then
+    echo "      WARNING: GOTHAM_TURN_DTLS is empty and this authority gives calls: apps from 2.6 on will not reach its call servers over DTLS."
+  fi
   ssh_ "$host" "sudo bash -s -- $UNIT /tmp/$BINARY_NAME-new '${HOST_DTLS[$host]}'" <<'REMOTE' || { echo "[!] The new authority would not run as the one of $host does (see above): nothing has been installed on any host." >&2; exit 1; }
 set -eu
 pid=$(systemctl show -p MainPID --value "$1")
@@ -450,7 +455,7 @@ if ! said=$(runuser -u "${runas:-root}" -- "$2" "${words[@]:1}" --check-config 2
 fi
 printf '%s\n' "$said" | sed 's/^/      /'
 if [ "$(systemctl show -p ProtectSystem --value "$1")" = strict ]; then
-  echo "      WARNING if registry.json is outside these: the unit may write only $(systemctl show -p ReadWritePaths --value "$1") $(systemctl show -p StateDirectory --value "$1")"
+  echo "      registry.json must be inside what the unit may write: $(systemctl show -p ReadWritePaths --value "$1") $(systemctl show -p StateDirectory --value "$1")"
 fi
 REMOTE
   if [[ "$WANT_HTTPS" == "1" ]]; then
