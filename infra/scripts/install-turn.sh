@@ -22,6 +22,9 @@ REALM="${TURN_REALM:-${EXTERNAL_IP:-gotham.local}}"
 SECRET_FILE="${SECRET_FILE:-/etc/gotham-turn/secret}"
 TLS_CERT="${TLS_CERT:-}"
 TLS_KEY="${TLS_KEY:-}"
+DTLS_PORT=5349
+DTLS_CERT="${TURN_DTLS_CERT:-/etc/gotham-turn/dtls-cert.pem}"
+DTLS_KEY="${TURN_DTLS_KEY:-/etc/gotham-turn/dtls-key.pem}"
 USER_QUOTA="${TURN_USER_QUOTA:-6}"
 MAX_LIFETIME="${TURN_MAX_ALLOCATE_LIFETIME:-600}"
 QUOTAS_PER_NETWORK="${TURN_QUOTAS_PER_NETWORK:-8}"
@@ -129,11 +132,28 @@ EOF
   exit 1
 fi
 
+if [[ -n "${TLS_CERT}" && -z "${TLS_KEY}" ]] || [[ -z "${TLS_CERT}" && -n "${TLS_KEY}" ]]; then
+  echo "error: set both TLS_CERT and TLS_KEY, or neither." >&2
+  exit 1
+fi
+
 if [[ -n "${TLS_CERT}" ]]; then
-  TURN_URL="turns:${REALM}:5349"
+  TURN_URL="turns:${REALM}:${DTLS_PORT}"
+  TURN_HOST="${REALM}"
+  DTLS_CERT="${TLS_CERT}"
+  DTLS_KEY="${TLS_KEY}"
 else
   TURN_URL="turn:${EXTERNAL_IP}:3478"
+  TURN_HOST="${EXTERNAL_IP}"
 fi
+
+key_fingerprint() {
+  if [[ ! -r "${DTLS_CERT}" ]] || ! command -v openssl >/dev/null 2>&1; then
+    printf '<SHA-256 of the public key of %s>' "${DTLS_CERT}"
+    return 0
+  fi
+  openssl x509 -in "${DTLS_CERT}" -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum | cut -d' ' -f1
+}
 
 authority_flags() {
   cat <<EOF
@@ -144,7 +164,17 @@ authority_flags() {
      --authority-key <...> --listen 0.0.0.0:8443 \\
      --turn-url ${TURN_URL} \\
      --turn-secret-file ${SECRET_FILE} \\
-     --turn-quotas-per-network ${QUOTAS_PER_NETWORK}
+     --turn-quotas-per-network ${QUOTAS_PER_NETWORK} \\
+     --turn-dtls ${TURN_HOST}:${DTLS_PORT}=$(key_fingerprint)
+
+ With upgrade-authority.sh, give the same value in GOTHAM_TURN_DTLS, one
+ space between two call servers.
+
+ --turn-dtls makes apps from 2.6 on reach this server over DTLS only, on
+ ${DTLS_PORT}/udp, with the key above pinned. Open ${DTLS_PORT}/udp in the cloud firewall
+ and check it BEFORE adding the flag: those apps never fall back to clear TURN,
+ so their calls fail while the port is closed. Older apps keep using 3478/udp.
+ A new key (a replaced certificate) needs the new fingerprint on the authority.
 
  /turn is unauthenticated: the authority gives a credential to anyone who
  asks, bounded per client network (an IPv4 /24 or an IPv6 /48) only. One
@@ -238,20 +268,21 @@ write_config() {
   echo "no-cli"
   echo "no-software-attribute"
   if [[ -n "${TURN_LOG:-}" ]]; then
-    echo "log-file=/var/log/turnserver/turn.log"
+    echo "log-file=stdout"
     echo "simple-log"
   else
     echo "log-file=/dev/null"
     echo "simple-log"
     echo "no-stdout-log"
   fi
-  if [[ -n "${TLS_CERT}" && -n "${TLS_KEY}" ]]; then
-    echo "tls-listening-port=5349"
-    echo "cert=${TLS_CERT}"
-    echo "pkey=${TLS_KEY}"
-    echo "no-tlsv1"
-    echo "no-tlsv1_1"
+  echo "tls-listening-port=${DTLS_PORT}"
+  echo "cert=${DTLS_CERT}"
+  echo "pkey=${DTLS_KEY}"
+  if [[ -z "${TLS_CERT}" ]]; then
+    echo "no-tls"
   fi
+  echo "no-tlsv1"
+  echo "no-tlsv1_1"
 }
 
 if [[ "${PRINT_ONLY}" -eq 1 ]]; then
@@ -260,7 +291,29 @@ if [[ "${PRINT_ONLY}" -eq 1 ]]; then
   exit 0
 fi
 
+old_value() {
+  [[ -f "${CONF}" ]] || return 0
+  sed -n "s/^$1=//p" "${CONF}" | head -1
+}
+OLD_SECRET="$(old_value static-auth-secret)"
+if [[ -n "${OLD_SECRET}" && -z "${TURN_SECRET:-}" ]]; then
+  if [[ ! -s "${SECRET_FILE}" || "$(cat "${SECRET_FILE}")" != "${OLD_SECRET}" ]]; then
+    echo "error: ${CONF} uses a secret that is not the one in ${SECRET_FILE}: going on would cut the calls, because the authority keeps the old one. Name the right file with SECRET_FILE=. Nothing was changed." >&2
+    exit 1
+  fi
+fi
+if [[ -z "${TLS_CERT}" ]]; then
+  OLD_CERT="$(old_value cert)"
+  if [[ -n "${OLD_CERT}" && "${OLD_CERT}" != "${DTLS_CERT}" ]]; then
+    echo "error: ${CONF} serves a certificate of yours (${OLD_CERT}): run this again with TLS_CERT and TLS_KEY naming it and its key. Nothing was changed." >&2
+    exit 1
+  fi
+fi
+unset OLD_SECRET
+
 mkdir -p "$(dirname "${SECRET_FILE}")"
+NEW_SECRET=0
+[[ -s "${SECRET_FILE}" ]] || NEW_SECRET=1
 (
   umask 077
   if [[ -n "${TURN_SECRET:-}" ]]; then
@@ -269,7 +322,9 @@ mkdir -p "$(dirname "${SECRET_FILE}")"
     head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "${SECRET_FILE}"
   fi
 )
-chmod 600 "${SECRET_FILE}"
+if [[ "${NEW_SECRET}" -eq 1 ]]; then
+  chmod 600 "${SECRET_FILE}"
+fi
 SECRET="$(cat "${SECRET_FILE}")"
 
 if [[ "${LOCAL_IP}" != "${EXTERNAL_IP}" ]]; then
@@ -279,9 +334,23 @@ fi
 echo "▸ Installing coturn…"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq coturn
+apt-get install -y -qq coturn openssl
+
+if [[ -z "${TLS_CERT}" ]]; then
+  install -d -m 0755 "$(dirname "${DTLS_CERT}")" "$(dirname "${DTLS_KEY}")"
+  if [[ ! -s "${DTLS_CERT}" || ! -s "${DTLS_KEY}" ]]; then
+    echo "▸ Making the key of the encrypted way to this server…"
+    (umask 077 && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+      -nodes -days 3650 -subj "/CN=call" -keyout "${DTLS_KEY}" -out "${DTLS_CERT}" 2>/dev/null)
+  fi
+  chown root:turnserver "${DTLS_CERT}" "${DTLS_KEY}"
+  chmod 640 "${DTLS_CERT}" "${DTLS_KEY}"
+fi
 
 echo "▸ Writing ${CONF}…"
+if [[ -f "${CONF}" ]]; then
+  cp -pn "${CONF}" "${CONF}.bak-first"
+fi
 (umask 077 && write_config "${SECRET}" > "${CONF}")
 chmod 640 "${CONF}"
 
@@ -289,7 +358,26 @@ sed -i 's/^#\?TURNSERVER_ENABLED=.*/TURNSERVER_ENABLED=1/' /etc/default/coturn 2
   echo "TURNSERVER_ENABLED=1" > /etc/default/coturn
 
 systemctl enable coturn >/dev/null 2>&1 || true
-systemctl restart coturn
+JOURNAL="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/journal-memory.sh"
+if [[ -f "${JOURNAL}" ]]; then
+  bash "${JOURNAL}" apply turn coturn
+  if ! systemctl restart coturn; then
+    echo "[!] coturn does not start with its journal in memory: that setting is taken back."
+    bash "${JOURNAL}" revert turn coturn
+    if ! systemctl restart coturn; then
+      if [[ -f "${CONF}.bak-first" ]]; then
+        cp -p "${CONF}.bak-first" "${CONF}"
+        systemctl restart coturn
+        echo "[!] coturn does not start with the new ${CONF}: the one from before is back and serves the calls." >&2
+      fi
+      exit 1
+    fi
+  fi
+else
+  echo "[!] journal-memory.sh is not beside this script: coturn keeps logging to the system journal."
+  echo "    Copy infra/scripts/journal-memory.sh to this host and run this script again."
+  systemctl restart coturn
+fi
 
 install_allocation_check() {
   local here source
@@ -342,9 +430,32 @@ if command -v ufw >/dev/null 2>&1; then
   echo "▸ Opening firewall ports (ufw)…"
   ufw allow 3478/udp comment 'gotham-turn' >/dev/null 2>&1 || true
   ufw allow 3478/tcp comment 'gotham-turn' >/dev/null 2>&1 || true
-  [[ -n "${TLS_CERT}" ]] && ufw allow 5349/tcp comment 'gotham-turn-tls' >/dev/null 2>&1 || true
+  ufw allow "${DTLS_PORT}/udp" comment 'gotham-turn-dtls' >/dev/null 2>&1 || true
+  [[ -n "${TLS_CERT}" ]] && ufw allow "${DTLS_PORT}/tcp" comment 'gotham-turn-tls' >/dev/null 2>&1 || true
   ufw allow "${MIN_PORT}:${MAX_PORT}/udp" comment 'gotham-turn-relay' >/dev/null 2>&1 || true
 fi
+
+open_dtls_in_iptables() {
+  local rules=/etc/iptables/rules.v4 new
+  local rule=(-p udp -m udp --dport "${DTLS_PORT}" -m comment --comment amon-turn-dtls -j ACCEPT)
+  command -v iptables >/dev/null 2>&1 || return 0
+  if command -v ufw >/dev/null 2>&1 && grep -q '^Status: active' <<<"$(ufw status)"; then
+    return 0
+  fi
+  grep -qE -- '^(-P INPUT DROP|-A INPUT .*-j (REJECT|DROP))' <<<"$(iptables -S INPUT 2>/dev/null)" || return 0
+  iptables -C INPUT "${rule[@]}" 2>/dev/null || iptables -I INPUT "${rule[@]}"
+  if [[ -f "${rules}" ]] && ! grep -q amon-turn-dtls "${rules}"; then
+    new="$(mktemp)"
+    awk -v add="-A INPUT ${rule[*]}" '
+      /^\*/ { filter = ($0 == "*filter") }
+      filter && !done && (/^-A INPUT .*-j (REJECT|DROP)/ || /^COMMIT/) { print add; done = 1 }
+      { print }' "${rules}" > "${new}"
+    cat "${new}" > "${rules}"
+    rm -f "${new}"
+  fi
+  echo "▸ iptables: UDP ${DTLS_PORT} opened."
+}
+open_dtls_in_iptables
 
 if [[ "${#PEERS[@]}" -eq 0 ]]; then
   cat <<EOF
@@ -364,6 +475,7 @@ cat <<EOF
  TURN URL     : ${TURN_URL}
  Shared secret: ${SECRET_FILE}  (chmod 600 — keep it secret)
  Relay ports  : ${MIN_PORT}-${MAX_PORT}/udp  (open them in the cloud firewall)
+ Encrypted    : ${DTLS_PORT}/udp, DTLS  (open it in the cloud firewall too)
  Allocations  : ${TOTAL_QUOTA} in all, ${USER_QUOTA} per quota name, ${MAX_LIFETIME} s at most between refreshes
  Monitor      : gotham-turn-allocations.timer, every minute; a failed run of
                 gotham-turn-allocations.service means more than ${ALERT_PERCENT}% of total-quota is in use

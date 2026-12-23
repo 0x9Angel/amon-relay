@@ -14,7 +14,9 @@ use tokio::sync::Mutex;
 use tracing::debug;
 
 use crate::static_key::StaticKey;
-use crate::transport::{noise_initiator_handshake, write_noise_frame, TransportError};
+use crate::transport::{
+    connect_relay, noise_initiator_handshake, write_noise_frame, Label, Service, TransportError,
+};
 
 pub mod next_hops;
 
@@ -203,6 +205,7 @@ impl Drop for OpeningTurn<'_> {
 
 pub struct ConnectionPool {
     endpoint: Endpoint,
+    label: Label,
     my_sk: StaticKey,
     pool: Mutex<HashMap<PoolKey, Arc<PooledConnection>>>,
     opening: OpeningGates,
@@ -221,6 +224,7 @@ impl ConnectionPool {
     pub fn new(endpoint: Endpoint, my_sk: StaticKey) -> Self {
         Self {
             endpoint,
+            label: Label::default(),
             my_sk,
             pool: Mutex::new(HashMap::new()),
             opening: std::sync::Mutex::new(HashMap::new()),
@@ -233,6 +237,12 @@ impl ConnectionPool {
             queue: PacketQueue::new(DEFAULT_MAX_QUEUED_PACKETS, DEFAULT_MAX_QUEUED_PER_SOURCE),
             next_hops: Arc::default(),
         }
+    }
+
+    #[must_use]
+    pub fn with_label(mut self, label: Label) -> Self {
+        self.label = label;
+        self
     }
 
     #[must_use]
@@ -400,7 +410,7 @@ impl ConnectionPool {
         peer_pk: [u8; 32],
     ) -> Result<Arc<PooledConnection>, TransportError> {
         tokio::time::timeout(self.connect_timeout, async {
-            let conn = self.endpoint.connect(addr, "gotham-relay.local")?.await?;
+            let conn = connect_relay(&self.endpoint, addr, Service::Mixnet, self.label).await?;
             let (mut send, mut recv) = conn.open_bi().await?;
             let noise = {
                 let sk = self.my_sk.get().ok_or(TransportError::KeyWiped)?;

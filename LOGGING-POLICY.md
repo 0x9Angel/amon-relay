@@ -14,8 +14,7 @@ seizure of that machine would expose.
 
 At the default log level, a relay records **no user IP addresses** and **no
 message content**. What it holds that matters is the mailbox: sealed envelopes
-waiting to be collected, on disk, for up to 7 days by default — and up to 30 if
-the sender asks for it. It also keeps its replay-protection set on disk — opaque
+waiting to be collected, on disk, for up to 7 days. It also keeps its replay-protection set on disk — opaque
 per-packet MACs with timestamps, the last few minutes only, owner-readable —
 so a restart does not reopen the replay window. See "Replay protection" below
 for exactly what that file does and does not say.
@@ -29,28 +28,28 @@ and dropped, and the reason for each drop (`bad MAC`, `malformed`,
 `rate limited`, `replay`, `self-loop`), plus enrollment and connection-limit
 events. None of these carry a user identity or an IP address.
 
-**Two identifiers do appear**, both belonging to *relays* rather than users, and
-only if you run in rendezvous mode:
-
-- `peer = <hex public key>` in the rendezvous subsystem (`rendezvous.rs:176`,
-  `:188`) — the long-term public key of a relay keeping a tunnel open through
-  yours. A third occurrence at `:198` is `debug!` and is not emitted by default.
-- `r = <ip:port>` (`rendezvous.rs:219`, `:220`, `:241`) — the address of the
-  rendezvous relay **your** relay dials when it is itself behind CGNAT. This is
-  an IP address, at `info` level. It is the address of a public relay, not of any
-  user, and it is already in the signed directory for anyone to read. We correct
-  it here because an earlier version of this document said "no IP addresses"
-  without qualification, and that was not exactly true.
+At that level no line holds an IP address or a key, of a user or of a relay. An
+authority is named by its position in the `--authority-url` options of the
+relay. An earlier version of this document listed two relay identifiers that
+appeared in rendezvous mode: they are no longer written.
 
 **Raising the level is not neutral.** `RUST_LOG=debug` or `trace` will emit
 substantially more, and you should assume it becomes identifying. Do not run a
 production relay above `info` unless you are debugging, and lower it again
 afterwards.
 
-**Logs go to the systemd journal**, so their retention is whatever your host is
-configured for. Check `journalctl --disk-usage` and your `journald.conf`. If you
-want them gone quickly, set `MaxRetentionSec` there. We do not manage this for
-you and cannot.
+**On the hosts the fleet scripts maintain** (`upgrade-fleet.sh`,
+`upgrade-authority.sh`, `install-turn.sh`), relays, authorities and coturn write
+to a journal of their own, `amon`, held **in memory only**: 48 hours at most,
+gone at a reboot. Read it with `journalctl --namespace=amon -u <unit>`. The logs
+written to disk before stay there until the operator erases them
+(`infra/scripts/journal-memory.sh erase`).
+
+**A relay installed by `install-relay.sh`** writes to `/var/log/gotham/`, rotated
+by the settings of the installer. Any other install logs to the systemd journal,
+so retention is whatever the host is configured for: check
+`journalctl --disk-usage` and `journald.conf`, and set `MaxRetentionSec` there if
+you want the lines gone quickly.
 
 ## Mailbox contents
 
@@ -58,17 +57,15 @@ If your relay runs with the mailbox enabled, it stores **sealed envelopes** for
 recipients who are not currently online.
 
 - The envelopes are encrypted. Your relay cannot read them.
-- Default retention is **7 days**, but the sender sets the lifetime per deposit
-  and the relay clamps it to a **30-day maximum**
-  (`default_ttl_secs` / `max_ttl_secs`, `crypto-gotham/src/mailbox.rs`). So the
-  honest worst case is 30 days, not 7. Judge your exposure on 30.
+- A message is kept **7 days at most**, whatever lifetime the sender asks for
+  (`DEFAULT_MAX_TTL_SECS`, `crypto-gotham/src/mailbox.rs`).
 - The mailbox is **persisted to disk** so a restart does not lose messages
   (`main.rs:394`, "loaded mailbox snapshot from disk"). It survives reboots. It
   is on your filesystem.
 - Fetching requires a possession proof; a bad proof is refused and logged.
 
-What this means concretely: a machine seized today holds **up to 30 days** of
-encrypted envelopes in the worst case — a week for a typical deposit — plus the
+What this means concretely: a machine seized today holds **up to 7 days** of
+encrypted envelopes, plus the
 mailbox identifiers they are filed under. The content is not readable. The
 identifiers and the timing are metadata, and we do not pretend otherwise.
 
@@ -80,8 +77,8 @@ can compute their mailbox id and show that this person received mail on this
 relay, and when. It does not reveal who wrote to them, or what was said. It
 does place a named individual on your machine at given times.
 
-**There is no flag to shorten this.** The 7-day default and the 30-day ceiling
-are compiled in (`MailboxPolicy::default()`); the relay exposes `--mailbox`,
+**There is no flag to shorten this.** The 7-day lifetime is
+compiled in (`MailboxPolicy::default()`); the relay exposes `--mailbox`,
 `--mailbox-store` and `--allow-unauthenticated-mailbox-fetch`, and nothing that
 tunes the lifetime. We would rather say so than let you search for an option
 that is not there.
@@ -147,8 +144,5 @@ relay is up, gone on reboot, never written to your disk.
 
 ---
 
-*Checked against the source on 2026-09-12. The previous review was 2026-08-03;
-re-checking it corrected two understatements — the mailbox ceiling is 30 days
-and not 7, and `info` does log one relay IP address in rendezvous mode. Both are
-described above. If you find another divergence, that is a bug and we want the
-issue.*
+*Checked against the source of 0.12.4 on 2026-12-23. If you find a divergence,
+that is a bug and we want the issue.*

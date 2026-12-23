@@ -18,8 +18,8 @@ use tracing::{debug, info, warn};
 
 use crate::pool::next_hops::NextHops;
 use crate::transport::{
-    build_gossip_client_endpoint, noise_initiator_handshake, read_noise_blob_capped,
-    write_noise_blob, GossipService, TransportError, MAX_GOSSIP_FRAME,
+    build_gossip_client_endpoint, connect_relay, noise_initiator_handshake, read_noise_blob_capped,
+    write_noise_blob, GossipService, Label, Service, TransportError, MAX_GOSSIP_FRAME,
 };
 
 const GOSSIP_FANOUT: usize = 3;
@@ -56,6 +56,7 @@ pub struct GossipNode {
     authority_set: Arc<AuthoritySet>,
     roster: Arc<Mutex<Roster>>,
     endpoint: Endpoint,
+    label: Label,
     seq: AtomicU64,
     round_timeout: Duration,
     next_hops: Arc<NextHops>,
@@ -72,10 +73,17 @@ impl GossipNode {
             authority_set,
             roster,
             endpoint: build_gossip_client_endpoint()?,
+            label: Label::default(),
             seq: AtomicU64::new(now_unix()),
             round_timeout: GOSSIP_ROUND_TIMEOUT,
             next_hops: Arc::default(),
         })
+    }
+
+    #[must_use]
+    pub fn with_label(mut self, label: Label) -> Self {
+        self.label = label;
+        self
     }
 
     #[must_use]
@@ -165,6 +173,7 @@ impl GossipNode {
                 self.round_timeout,
                 gossip_round_client(
                     &self.endpoint,
+                    self.label,
                     addr,
                     &kem,
                     &self.cfg.noise_sk,
@@ -214,17 +223,14 @@ pub fn spawn_gossip_loop(node: Arc<GossipNode>, interval: Duration) {
 
 async fn gossip_round_client(
     endpoint: &Endpoint,
+    label: Label,
     peer_addr: SocketAddr,
     peer_kem_pk: &[u8; 32],
     my_sk: &[u8; 32],
     roster: &Arc<Mutex<Roster>>,
     set: &AuthoritySet,
 ) -> Result<usize, GossipError> {
-    let conn = endpoint
-        .connect(peer_addr, "gotham-relay.local")
-        .map_err(TransportError::Connect)?
-        .await
-        .map_err(TransportError::Connection)?;
+    let conn = connect_relay(endpoint, peer_addr, Service::Gossip, label).await?;
     let (mut send, mut recv) = conn.open_bi().await.map_err(TransportError::Connection)?;
     let mut noise = noise_initiator_handshake(my_sk, peer_kem_pk, &mut send, &mut recv).await?;
 

@@ -246,6 +246,57 @@ pub const RENDEZVOUS_ALPN: &[u8] = b"gotham-rdv/1";
 
 pub const RENDEZVOUS_QUERY_ALPN: &[u8] = b"gotham-rdvq/1";
 
+pub const NEUTRAL_ALPN: &[u8] = b"h3";
+
+pub const FORMER_SERVER_NAME: &str = "gotham-relay.local";
+
+const CERTIFICATE_NAME: &str = "localhost";
+
+const RENDEZVOUS_IDLE_TIMEOUT_MS: u32 = 60_000;
+
+const SERVICE_BYTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Label {
+    #[default]
+    Former,
+    Neutral,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Service {
+    Mixnet = 1,
+    Mailbox = 2,
+    Gossip = 3,
+    Rendezvous = 4,
+    RendezvousQuery = 5,
+}
+
+impl Service {
+    #[must_use]
+    pub fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            1 => Some(Self::Mixnet),
+            2 => Some(Self::Mailbox),
+            3 => Some(Self::Gossip),
+            4 => Some(Self::Rendezvous),
+            5 => Some(Self::RendezvousQuery),
+            _ => None,
+        }
+    }
+
+    fn from_former_alpn(alpn: Option<&[u8]>) -> Self {
+        match alpn {
+            Some(a) if a == MAILBOX_ALPN => Self::Mailbox,
+            Some(a) if a == GOSSIP_ALPN => Self::Gossip,
+            Some(a) if a == RENDEZVOUS_ALPN => Self::Rendezvous,
+            Some(a) if a == RENDEZVOUS_QUERY_ALPN => Self::RendezvousQuery,
+            _ => Self::Mixnet,
+        }
+    }
+}
+
 pub const MAX_GOSSIP_FRAME: usize = 4 * 1024 * 1024;
 
 const NOISE_CHUNK: usize = 32 * 1024;
@@ -288,8 +339,29 @@ pub enum TransportError {
     KeyWiped,
 }
 
+impl TransportError {
+    pub fn kind(&self) -> String {
+        match self {
+            Self::Io(e) => format!("io: {}", e.kind()),
+            Self::Connect(_) => "quic connect".into(),
+            Self::Connection(_) => "quic connection".into(),
+            Self::Write(_) => "quic write".into(),
+            Self::Read(_) => "quic read".into(),
+            Self::Rustls(_) => "rustls".into(),
+            Self::Rcgen(_) => "rcgen".into(),
+            Self::Noise(_) => "noise".into(),
+            Self::BadHandshake => "malformed handshake message".into(),
+            Self::Unreachable(_) => "unreachable".into(),
+            Self::Stalled => "stalled".into(),
+            Self::Busy => "busy".into(),
+            Self::KeyWiped => "static key wiped".into(),
+        }
+    }
+}
+
 const CLOSE_BUSY: u32 = 2;
 const CLOSE_IDLE: u32 = 3;
+const CLOSE_NO_SERVICE: u32 = 4;
 
 const SERVER_STREAM_WINDOW: u32 = 256 * 1024;
 const SERVER_CONNECTION_WINDOW: u32 = 1024 * 1024;
@@ -335,10 +407,13 @@ async fn within<T>(
 
 pub fn make_self_signed_cert(
 ) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>), TransportError> {
-    let cert = rcgen::generate_simple_self_signed(vec!["gotham-relay.local".into()])?;
-    let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+    let mut params = rcgen::CertificateParams::new(vec![CERTIFICATE_NAME.to_string()])?;
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    let key_pair = rcgen::KeyPair::generate()?;
+    let cert = params.self_signed(&key_pair)?;
+    let cert_der = CertificateDer::from(cert.der().to_vec());
     let key_der: PrivateKeyDer<'static> =
-        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
     Ok((cert_der, key_der))
 }
 
@@ -414,6 +489,7 @@ pub(crate) fn server_config(
         GOSSIP_ALPN.to_vec(),
         RENDEZVOUS_ALPN.to_vec(),
         RENDEZVOUS_QUERY_ALPN.to_vec(),
+        NEUTRAL_ALPN.to_vec(),
     ];
     let quic_server_config =
         QuicServerConfig::try_from(server_crypto).map_err(|_| TransportError::BadHandshake)?;
@@ -468,30 +544,50 @@ pub fn build_gossip_client_endpoint() -> Result<Endpoint, TransportError> {
 }
 
 pub fn build_rendezvous_client_endpoint() -> Result<Endpoint, TransportError> {
-    let mut client_crypto = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(SkipServerVerification))
-        .with_no_client_auth();
-    client_crypto.alpn_protocols = vec![RENDEZVOUS_ALPN.to_vec()];
-    let quic_client_config =
-        QuicClientConfig::try_from(client_crypto).map_err(|_| TransportError::BadHandshake)?;
-    let mut client_config = ClientConfig::new(Arc::new(quic_client_config));
+    client_endpoint(client_config(
+        RENDEZVOUS_ALPN,
+        Some(rendezvous_transport()),
+    )?)
+}
+
+fn rendezvous_transport() -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(std::time::Duration::from_secs(15)));
     transport.max_idle_timeout(Some(
-        quinn::IdleTimeout::try_from(std::time::Duration::from_secs(60))
-            .map_err(|_| TransportError::BadHandshake)?,
+        quinn::VarInt::from_u32(RENDEZVOUS_IDLE_TIMEOUT_MS).into(),
     ));
-    client_config.transport_config(Arc::new(transport));
+    transport
+}
 
-    let mut endpoint = Endpoint::client("0.0.0.0:0".parse().map_err(|_| {
-        TransportError::Io(std::io::Error::new(
-            std::io::ErrorKind::AddrNotAvailable,
-            "bad client bind addr",
-        ))
-    })?)?;
-    endpoint.set_default_client_config(client_config);
-    Ok(endpoint)
+fn neutral_client_config(service: Service) -> Result<ClientConfig, TransportError> {
+    let transport = match service {
+        Service::Mixnet => Some(send_only_transport()),
+        Service::Rendezvous => Some(rendezvous_transport()),
+        Service::Mailbox | Service::Gossip | Service::RendezvousQuery => None,
+    };
+    client_config(NEUTRAL_ALPN, transport)
+}
+
+pub async fn connect_relay(
+    endpoint: &Endpoint,
+    addr: SocketAddr,
+    service: Service,
+    label: Label,
+) -> Result<quinn::Connection, TransportError> {
+    if label == Label::Former {
+        return Ok(endpoint.connect(addr, FORMER_SERVER_NAME)?.await?);
+    }
+    let conn = endpoint
+        .connect_with(
+            neutral_client_config(service)?,
+            addr,
+            &addr.ip().to_string(),
+        )?
+        .await?;
+    let mut stream = conn.open_uni().await?;
+    stream.write_all(&[service as u8]).await?;
+    stream.finish().ok();
+    Ok(conn)
 }
 
 async fn write_handshake_msg(send: &mut SendStream, msg: &[u8]) -> Result<(), TransportError> {
@@ -781,9 +877,19 @@ pub async fn probe_relay_liveness(
     initiator_sk: &[u8; 32],
     timeout: std::time::Duration,
 ) -> Result<(), TransportError> {
+    probe_relay_liveness_as(addr, expected_pk, initiator_sk, timeout, Label::Former).await
+}
+
+pub async fn probe_relay_liveness_as(
+    addr: SocketAddr,
+    expected_pk: &[u8; 32],
+    initiator_sk: &[u8; 32],
+    timeout: std::time::Duration,
+    label: Label,
+) -> Result<(), TransportError> {
     let fut = async {
         let endpoint = build_client_endpoint()?;
-        let conn = endpoint.connect(addr, "gotham-relay.local")?.await?;
+        let conn = connect_relay(&endpoint, addr, Service::Mixnet, label).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
         let _ = noise_initiator_handshake(initiator_sk, expected_pk, &mut send, &mut recv).await?;
         conn.close(0u32.into(), b"probe ok");
@@ -1288,7 +1394,7 @@ fn dispatch_outcome(
                     match pool.rendezvous().push(&next_node_id, &packet).await {
                         Ok(true) => debug!("forward via rendezvous ok"),
                         Ok(false) => debug!("rendezvous forward dropped: no live tunnel"),
-                        Err(e) => warn!(error = ?e, "rendezvous push failed"),
+                        Err(e) => warn!(error = %e.kind(), "rendezvous push failed"),
                     }
                 } else {
                     match pool
@@ -1301,7 +1407,7 @@ fn dispatch_outcome(
                         .await
                     {
                         Ok(()) => debug!("forward via pool ok"),
-                        Err(e) => warn!(error = ?e, "forward via pool failed"),
+                        Err(e) => warn!(error = %e.kind(), "forward via pool failed"),
                     }
                 }
             });
@@ -1317,11 +1423,20 @@ pub async fn forward_packet_within(
     packet: &[u8],
     limit: std::time::Duration,
 ) -> Result<(), TransportError> {
+    forward_labelled(endpoint, addr, peer_pk, my_sk, packet, limit, Label::Former).await
+}
+
+async fn forward_labelled(
+    endpoint: &Endpoint,
+    addr: SocketAddr,
+    peer_pk: &[u8; 32],
+    my_sk: &[u8; 32],
+    packet: &[u8],
+    limit: std::time::Duration,
+    label: Label,
+) -> Result<(), TransportError> {
     within(limit, async {
-        let conn = endpoint
-            .connect(addr, "gotham-relay.local")
-            .map_err(TransportError::Connect)?
-            .await?;
+        let conn = connect_relay(endpoint, addr, Service::Mixnet, label).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
         let mut noise = noise_initiator_handshake(my_sk, peer_pk, &mut send, &mut recv).await?;
         write_noise_frame(&mut noise, &mut send, packet).await?;
@@ -1340,6 +1455,26 @@ pub async fn forward_packet(
     packet: &[u8],
 ) -> Result<(), TransportError> {
     forward_packet_within(endpoint, addr, peer_pk, my_sk, packet, FORWARD_TIMEOUT).await
+}
+
+pub async fn forward_packet_as(
+    endpoint: &Endpoint,
+    addr: SocketAddr,
+    peer_pk: &[u8; 32],
+    my_sk: &[u8; 32],
+    packet: &[u8],
+    label: Label,
+) -> Result<(), TransportError> {
+    forward_labelled(
+        endpoint,
+        addr,
+        peer_pk,
+        my_sk,
+        packet,
+        FORWARD_TIMEOUT,
+        label,
+    )
+    .await
 }
 
 fn spawn_replay_persistence(relay: Arc<Mutex<Relay>>) {
@@ -1398,7 +1533,7 @@ pub async fn run_rendezvous_relay_shared(
     let pool = Arc::new(ConnectionPool::new(client, my_sk.clone()).with_next_hops(next_hops));
     spawn_replay_persistence(Arc::clone(&relay));
     let (tx, rx) = tokio::sync::mpsc::channel(crate::rendezvous::RENDEZVOUS_INBOUND_QUEUE);
-    info!(r = %r_addr, "starting as a CGNAT (rendezvous-hosted) relay — inbound via R only");
+    info!("starting as a CGNAT (rendezvous-hosted) relay — inbound via R only");
     tokio::spawn(crate::rendezvous::run_rendezvous_client(
         r_addr, r_pk, my_sk, tx,
     ));
@@ -1553,7 +1688,7 @@ pub async fn serve_endpoint_with_limits(
         services.next_hops.add_own(bound);
     }
     info!(
-        ?bound,
+        port = ?bound.map(|a| a.port()),
         mailbox = services.mailbox.is_some(),
         gossip = services.gossip.is_some(),
         "gotham-relay QUIC listener accepting (pooled forwards)"
@@ -1613,6 +1748,20 @@ pub async fn serve_endpoint_with_limits(
     Ok(())
 }
 
+async fn read_service(conn: &quinn::Connection) -> Option<Service> {
+    conn.set_max_concurrent_uni_streams(quinn::VarInt::from_u32(1));
+    let asked = tokio::time::timeout(SERVICE_BYTE_TIMEOUT, async {
+        let mut stream = conn.accept_uni().await.ok()?;
+        match stream.read_to_end(1).await.ok()?.as_slice() {
+            [byte] => Service::from_byte(*byte),
+            _ => None,
+        }
+    })
+    .await;
+    conn.set_max_concurrent_uni_streams(quinn::VarInt::from_u32(0));
+    asked.ok().flatten()
+}
+
 async fn serve_admitted(
     conn: quinn::Connection,
     sk: StaticKey,
@@ -1622,8 +1771,20 @@ async fn serve_admitted(
     timeouts: Timeouts,
 ) {
     let alpn = negotiated_alpn(&conn);
-    match alpn.as_deref() {
-        Some(a) if a == MAILBOX_ALPN => match services.mailbox {
+    let service = if alpn.as_deref() == Some(NEUTRAL_ALPN) {
+        match read_service(&conn).await {
+            Some(service) => service,
+            None => {
+                debug!("no known service asked for in time");
+                conn.close(CLOSE_NO_SERVICE.into(), b"");
+                return;
+            }
+        }
+    } else {
+        Service::from_former_alpn(alpn.as_deref())
+    };
+    match service {
+        Service::Mailbox => match services.mailbox {
             Some(mb) => {
                 if let Err(e) = serve_mailbox_connection_within(
                     conn,
@@ -1639,7 +1800,7 @@ async fn serve_admitted(
             }
             None => conn.close(1u32.into(), b"no mailbox here"),
         },
-        Some(a) if a == GOSSIP_ALPN => match services.gossip {
+        Service::Gossip => match services.gossip {
             Some(g) => {
                 if let Err(e) =
                     serve_gossip_connection_within(conn, sk, g.roster, g.authority_set, timeouts)
@@ -1650,7 +1811,7 @@ async fn serve_admitted(
             }
             None => conn.close(1u32.into(), b"no gossip here"),
         },
-        Some(a) if a == RENDEZVOUS_ALPN => {
+        Service::Rendezvous => {
             if let Err(e) = crate::rendezvous::serve_rendezvous_connection_within(
                 conn,
                 sk,
@@ -1662,7 +1823,7 @@ async fn serve_admitted(
                 debug!(error = ?e, "rendezvous connection ended");
             }
         }
-        Some(a) if a == RENDEZVOUS_QUERY_ALPN => {
+        Service::RendezvousQuery => {
             if let Err(e) = serve_rendezvous_query_within(
                 conn,
                 sk,
@@ -1675,7 +1836,7 @@ async fn serve_admitted(
                 debug!(error = ?e, "rendezvous query ended");
             }
         }
-        _ => {
+        Service::Mixnet => {
             if let Err(e) =
                 serve_connection_within(conn, sk, relay, pool, services.delivery, timeouts).await
             {
@@ -1730,6 +1891,9 @@ pub async fn serve_endpoint_with_services_shared(
     )
     .await
 }
+
+#[cfg(test)]
+mod label_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -2480,6 +2644,115 @@ pub(crate) mod tests {
         }
     }
 
+    fn traces_of(value: &[u8]) -> Vec<String> {
+        use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+        use base64::Engine;
+        vec![
+            hex::encode(value),
+            hex::encode_upper(value),
+            STANDARD_NO_PAD.encode(value),
+            URL_SAFE_NO_PAD.encode(value),
+            format!("{value:?}")
+                .trim_matches(|c| c == '[' || c == ']')
+                .to_string(),
+        ]
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn at_the_default_level_no_line_names_an_address_a_mailbox_or_a_key() {
+        init_crypto_provider();
+        let sink = LogSink::default();
+        let _logs = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(sink.clone())
+                .with_ansi(false)
+                .with_env_filter(tracing_subscriber::EnvFilter::new("info"))
+                .finish(),
+        );
+        let mut rng = rng();
+        let r_sk = clamped(0x61);
+        let r_pk = PublicKey::from(&StaticSecret::from(r_sk)).to_bytes();
+        let n_sk = clamped(0x62);
+        let n_pk = PublicKey::from(&StaticSecret::from(n_sk)).to_bytes();
+        let user_sk = clamped(0x63);
+        let user_pk = PublicKey::from(&StaticSecret::from(user_sk)).to_bytes();
+        let querier_sk = clamped(0x64);
+        let querier_pk = PublicKey::from(&StaticSecret::from(querier_sk)).to_bytes();
+        let id = crypto_gotham::mailbox::mailbox_id_for(&user_pk);
+
+        let server = build_server_endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
+        let r_addr = server.local_addr().unwrap();
+        tokio::spawn(serve_endpoint_with_services(
+            server,
+            crate::StaticKey::new(&r_sk),
+            Relay::new(r_sk, 100_000, std::time::Duration::from_secs(60), 0),
+            None,
+            Some(mailbox_with_a_share_of(8)),
+            None,
+            Some(querier_keys(Some(querier_pk))),
+        ));
+
+        let client = crate::MailboxClient::new(&mut rng).unwrap();
+        let sealed = vec![7u8; crypto_gotham::sealed::MIN_ENVELOPE_LEN];
+        client
+            .deposit(r_addr, &r_pk, id, sealed.clone(), 3600)
+            .await
+            .unwrap();
+        let got = client.fetch_all(r_addr, &r_pk, id, &user_sk).await.unwrap();
+        assert_eq!(got.len(), 1);
+        assert!(client.fetch_all(r_addr, &r_pk, id, &n_sk).await.is_err());
+
+        let framed = framed_deposit(&mut rng, r_pk, id);
+        let packet = one_hop_packet(&mut rng, r_pk, &framed);
+        let sender = build_client_endpoint().unwrap();
+        forward_packet(&sender, r_addr, &r_pk, &clamped(0x65), &packet)
+            .await
+            .unwrap();
+
+        tokio::spawn(run_rendezvous_relay(
+            r_addr,
+            r_pk,
+            crate::StaticKey::new(&n_sk),
+            Relay::new(n_sk, 100_000, std::time::Duration::from_secs(60), 0),
+            None,
+        ));
+        let mut hosted = false;
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let wait = std::time::Duration::from_secs(2);
+            if probe_rendezvous_hosting(r_addr, &r_pk, &querier_sk, &n_pk, wait)
+                .await
+                .is_ok_and(|yes| yes)
+            {
+                hosted = true;
+                break;
+            }
+        }
+        assert!(hosted, "the rendezvous never happened");
+        assert!(probe_rendezvous_hosting(
+            r_addr,
+            &r_pk,
+            &n_sk,
+            &n_pk,
+            std::time::Duration::from_secs(2)
+        )
+        .await
+        .is_err());
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let logged = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("rendezvous tunnel up"),
+            "nothing was captured: {logged}"
+        );
+        assert!(!logged.contains("127.0.0.1"), "an address: {logged}");
+        for value in [id, user_pk, n_pk, querier_pk] {
+            for trace in traces_of(&value) {
+                assert!(!logged.contains(&trace), "{trace} in: {logged}");
+            }
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn connections_turned_away_for_a_cap_are_reported_in_aggregate_and_never_by_address() {
         let sink = LogSink::default();
@@ -2641,7 +2914,11 @@ pub(crate) mod tests {
         );
     }
 
-    fn one_hop_packet(rng: &mut ChaCha20Rng, host_pk: [u8; 32], payload: &[u8]) -> Vec<u8> {
+    pub(super) fn one_hop_packet(
+        rng: &mut ChaCha20Rng,
+        host_pk: [u8; 32],
+        payload: &[u8],
+    ) -> Vec<u8> {
         let (alphas, sub_keys) = derive_route_secrets(rng, &[host_pk]).unwrap();
         let records = vec![RoutingRecord {
             flag: flag::IS_LAST_HOP,
@@ -2729,8 +3006,6 @@ pub(crate) mod tests {
         Arc::new(Mutex::new(Mailbox::new(
             crypto_gotham::mailbox::MailboxPolicy {
                 max_entries_per_source: entries,
-                min_entries_per_hop: 0,
-                min_bytes_per_hop: 0,
                 ..crypto_gotham::mailbox::MailboxPolicy::default()
             },
         )))

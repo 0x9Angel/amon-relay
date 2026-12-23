@@ -42,7 +42,8 @@ pub use transport::{
     make_unsealing_delivery_handler_from, run_relay_listener, run_relay_listener_with_mailbox,
     run_relay_listener_with_services, run_relay_listener_with_services_shared, serve_endpoint,
     serve_endpoint_with_mailbox, serve_endpoint_with_services, serve_endpoint_with_services_shared,
-    set_allow_unauthenticated_mailbox_fetch, DeliveryHandler, GossipService, TransportError,
+    set_allow_unauthenticated_mailbox_fetch, DeliveryHandler, GossipService, Label, Service,
+    TransportError,
 };
 
 pub fn init_crypto() {

@@ -90,7 +90,7 @@ exists.
   uses it continuously, including cover traffic that exists precisely so idle
   periods are not distinguishable from busy ones.
 - Disk, **only if you host a mailbox**: a snapshot of that same set, so up to
-  512 MB again, held up to 30 days in the worst case. Read
+  512 MB again, held up to 7 days. Read
   [LOGGING-POLICY.md](LOGGING-POLICY.md) before deciding — it says exactly what
   that means for a seized machine, and how to run with nothing at rest.
 - A machine you control and can keep patched.

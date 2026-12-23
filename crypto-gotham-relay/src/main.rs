@@ -568,11 +568,14 @@ fn mailbox_policy(
     let as_usize = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
     let bytes = max_bytes.map_or_else(|| default_mailbox_bytes(ram), as_usize);
     let base = MailboxLimits::for_bytes(bytes);
-    MailboxPolicy::sized(MailboxLimits {
-        bytes,
-        messages: max_messages.map_or(base.messages, as_usize),
-        mailboxes: max_mailboxes.map_or(base.mailboxes, as_usize),
-    })
+    MailboxPolicy {
+        keep_waiting_mail: true,
+        ..MailboxPolicy::sized(MailboxLimits {
+            bytes,
+            messages: max_messages.map_or(base.messages, as_usize),
+            mailboxes: max_mailboxes.map_or(base.mailboxes, as_usize),
+        })
+    }
 }
 
 fn beside(path: &Path, suffix: &str) -> PathBuf {
@@ -696,9 +699,8 @@ fn report_tallies(tallies: Tallies) {
         refused_share = tallies.refused_share,
         refused_mailbox = tallies.refused_mailbox,
         refused_store = tallies.refused_store,
-        "mailbox: deposits were refused for a sender's share, a recipient's room or a full store, \
-         or a relay delivering over the mixnet had its oldest envelopes rolled out to make room \
-         for newer ones"
+        "mailbox: deposits were refused for a sender's or a hop's share, a recipient's room or a \
+         full store; mail already waiting is kept"
     );
 }
 
@@ -1408,7 +1410,7 @@ async fn main() -> std::io::Result<()> {
                         )
                         .await
                     } else {
-                        info!(%listen_addr, "binding QUIC listener");
+                        info!(port = listen_addr.port(), "binding QUIC listener");
                         crypto_gotham_relay::transport::run_relay_listener_with_limits(
                             listen_addr, static_key, Arc::clone(&relay),
                             crypto_gotham_relay::transport::RelayServices {
@@ -1428,7 +1430,7 @@ async fn main() -> std::io::Result<()> {
                     }
                 } => {
                     if let Err(e) = res {
-                        warn!(error = ?e, "relay exited with error");
+                        warn!(error = %e.kind(), "relay exited with error");
                     }
                 }
                 _ = shutdown_signal() => {
@@ -1733,6 +1735,7 @@ mod tests {
     fn an_operators_ceiling_beats_the_memory_default_and_every_other_ceiling_follows() {
         let ram = Some(1024 * MIB);
         let by_memory = mailbox_policy(None, None, None, ram);
+        assert!(by_memory.keep_waiting_mail);
         assert_eq!(by_memory.max_total_bytes, 128 * MIB as usize);
         assert!(by_memory.max_total_msgs < MailboxPolicy::default().max_total_msgs);
         assert!(by_memory.max_bytes_per_source * 8 <= by_memory.max_total_bytes);

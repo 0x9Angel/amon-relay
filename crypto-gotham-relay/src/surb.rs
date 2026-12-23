@@ -949,8 +949,6 @@ mod tests {
     fn surb_fetch_policy(share: u8) -> crypto_gotham::mailbox::MailboxPolicy {
         crypto_gotham::mailbox::MailboxPolicy {
             max_entries_per_source: usize::from(share),
-            min_entries_per_hop: 0,
-            min_bytes_per_hop: 0,
             ..crypto_gotham::mailbox::MailboxPolicy::default()
         }
     }

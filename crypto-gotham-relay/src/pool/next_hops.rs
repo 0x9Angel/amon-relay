@@ -16,6 +16,7 @@ pub const UNPROVEN_PER_SOURCE: u32 = 30;
 pub const UNPROVEN_TOTAL: u32 = 240;
 const PROVEN_TTL: Duration = Duration::from_secs(24 * 3600);
 const PROVEN_CAP: usize = 1024;
+const PROVEN_PER_HOST: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
@@ -77,6 +78,13 @@ fn is_unicast(ip: IpAddr) -> bool {
         IpAddr::V6(v6) => {
             !v6.is_unspecified() && !v6.is_multicast() && v6.to_ipv4_mapped().is_none()
         }
+    }
+}
+
+fn host_of(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & (u128::MAX << 80)).into()),
     }
 }
 
@@ -234,14 +242,20 @@ impl NextHops {
                 *n = n.saturating_sub(1);
             }
         }
-        if state.proven.len() >= PROVEN_CAP && !state.proven.contains_key(&addr) {
-            let oldest = state
-                .proven
-                .iter()
-                .min_by_key(|(_, seen)| **seen)
-                .map(|(a, _)| *a);
-            if let Some(oldest) = oldest {
-                state.proven.remove(&oldest);
+        if !state.proven.contains_key(&addr) {
+            let host = host_of(addr.ip());
+            let of_host = |other: &SocketAddr| host_of(other.ip()) == host;
+            let crowded = state.proven.keys().filter(|a| of_host(a)).count() >= PROVEN_PER_HOST;
+            if crowded || state.proven.len() >= PROVEN_CAP {
+                let oldest = state
+                    .proven
+                    .iter()
+                    .filter(|(a, _)| !crowded || of_host(a))
+                    .min_by_key(|(_, seen)| **seen)
+                    .map(|(a, _)| *a);
+                if let Some(oldest) = oldest {
+                    state.proven.remove(&oldest);
+                }
             }
         }
         state.proven.insert(addr, now);
@@ -527,5 +541,37 @@ mod tests {
             })
             .count();
         assert_eq!(others, (UNPROVEN_TOTAL - UNPROVEN_PER_SOURCE - 1) as usize);
+    }
+
+    #[test]
+    fn one_address_cannot_push_the_fleet_out_of_the_known_relays() {
+        let hops = NextHops::public_only();
+        let start = Instant::now();
+        for relay in FLEET {
+            assert_eq!(hops.admit_dial_at(at(relay), from(STRANGER), start), Ok(()));
+            hops.handshaken_at(at(relay), from(STRANGER), start);
+        }
+        let later = start + Duration::from_secs(1);
+        for port in 2000..3100u16 {
+            let own = at(&format!("{STRANGER}:{port}"));
+            assert_eq!(hops.admit_dial_at(own, from(STRANGER), later), Ok(()));
+            hops.handshaken_at(own, from(STRANGER), later);
+        }
+        for port in 2000..3100u16 {
+            let own = at(&format!("[2a01:e0a:1:{port:x}::1]:443"));
+            assert_eq!(hops.admit_dial_at(own, from(STRANGER), later), Ok(()));
+            hops.handshaken_at(own, from(STRANGER), later);
+        }
+        assert_eq!(hops.lock().proven.len(), FLEET.len() + 2 * PROVEN_PER_HOST);
+        let attack = start + UNPROVEN_WINDOW;
+        for relay in FLEET {
+            for _ in 0..=UNPROVEN_PER_ADDRESS {
+                assert_eq!(
+                    hops.admit_dial_at(at(relay), from("8.8.8.8"), attack),
+                    Ok(()),
+                    "{relay}"
+                );
+            }
+        }
     }
 }

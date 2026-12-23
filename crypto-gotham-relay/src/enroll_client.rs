@@ -51,6 +51,35 @@ struct AuthorityTarget {
     enroll_url: String,
     pop_pk: Option<[u8; 32]>,
     pinned: bool,
+    position: usize,
+}
+
+fn names_a_secret_or_a_place(word: &str) -> bool {
+    let bare = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '[' && c != ']');
+    bare.parse::<std::net::IpAddr>().is_ok()
+        || bare.parse::<std::net::SocketAddr>().is_ok()
+        || bare
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse::<std::net::IpAddr>()
+            .is_ok()
+        || word.contains("://")
+        || word
+            .split(|c: char| !(c.is_ascii_alphanumeric() || "+/=_-".contains(c)))
+            .any(|run| run.len() >= 32 && run.bytes().any(|b| b.is_ascii_digit()))
+}
+
+fn scrub(body: &str) -> String {
+    body.split_whitespace()
+        .take(40)
+        .map(|word| {
+            if names_a_secret_or_a_place(word) {
+                "[removed]"
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn base_enrollment(cfg: &EnrollConfig, seq: u64, epoch: u64) -> RelayEnrollment {
@@ -119,6 +148,7 @@ pub async fn run_enrollment_loop(cfg: EnrollConfig) {
         base_url: primary,
         pop_pk: cfg.authority_pop_pk,
         pinned: cfg.authority_pop_pk.is_some(),
+        position: 1,
     });
     for url in &cfg.extra_authority_urls {
         let base = url.trim_end_matches('/').to_string();
@@ -127,6 +157,7 @@ pub async fn run_enrollment_loop(cfg: EnrollConfig) {
             base_url: base,
             pop_pk: None,
             pinned: false,
+            position: targets.len() + 1,
         });
     }
     if targets.len() > 1 {
@@ -214,7 +245,7 @@ async fn enroll_once(
         Some(pk) => attach_pop_proof(base.clone(), cfg, pk, seq),
         None => {
             warn!(
-                authority = %t.base_url,
+                authority = t.position,
                 "enroll: no authority PoP key yet (pin --authority-pop-key or wait for /pop) — the authority requires a possession proof and will reject until then"
             );
             base.clone()
@@ -230,17 +261,21 @@ async fn enroll_once(
     }
     match req.send().await {
         Ok(resp) if resp.status().is_success() => {
-            info!(seq, authority = %t.base_url, "enrolled with directory authority");
+            info!(
+                seq,
+                authority = t.position,
+                "enrolled with directory authority"
+            );
             Outcome::Enrolled
         }
         Ok(resp) => {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
             if !t.pinned && body.contains("possession proof") {
-                warn!(authority = %t.base_url, "enroll: possession proof rejected; will re-fetch the auto-provisioned PoP key next tick");
+                warn!(authority = t.position, "enroll: possession proof rejected; will re-fetch the auto-provisioned PoP key next tick");
                 t.pop_pk = None;
             }
-            warn!(%status, authority = %t.base_url, body = %body, "enroll rejected by authority (will retry)");
+            warn!(%status, authority = t.position, body = %scrub(&body), "enroll rejected by authority (will retry)");
             if status == reqwest::StatusCode::SERVICE_UNAVAILABLE
                 || status == reqwest::StatusCode::TOO_MANY_REQUESTS
             {
@@ -250,7 +285,7 @@ async fn enroll_once(
             }
         }
         Err(e) => {
-            warn!(error = %e, authority = %t.base_url, "enroll request failed (will retry)");
+            warn!(error = %e.without_url(), authority = t.position, "enroll request failed (will retry)");
             Outcome::Refused
         }
     }
@@ -267,6 +302,20 @@ pub fn parse_tier(s: &str) -> Result<RelayTier, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_refusal_from_an_authority_is_logged_without_its_addresses_or_keys() {
+        let key = "ab12".repeat(16);
+        let said = format!(
+            "rejected: probe of 203.0.113.7:9102 and [2001:db8::1]:443 via http://198.51.100.2/x for {key} failed"
+        );
+        let kept = super::scrub(&said);
+        for gone in ["203.0.113.7", "2001:db8", "198.51.100.2", key.as_str()] {
+            assert!(!kept.contains(gone), "{gone} in: {kept}");
+        }
+        assert!(kept.starts_with("rejected: probe of"), "{kept}");
+        assert!(kept.ends_with("failed"), "{kept}");
+    }
+
     use super::*;
 
     #[test]

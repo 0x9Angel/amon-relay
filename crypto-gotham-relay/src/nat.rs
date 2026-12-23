@@ -50,13 +50,12 @@ pub async fn upnp_autoconfigure(listen_port: u16, lease_secs: u32) -> Result<Nat
     let external = SocketAddr::new(external_ip, listen_port);
     if cgnat {
         warn!(
-            %external_ip,
             "UPnP mapping installed, but the router's WAN IP is private/CGNAT — this relay will \
              NOT be reachable from the internet (the authority's probe will fail). CGNAT needs the \
              reverse/rendezvous transport."
         );
     } else {
-        info!(%external, "UPnP-IGD port mapping installed — auto-advertising this address");
+        info!("UPnP-IGD port mapping installed — auto-advertising this address");
     }
 
     let renew_every = Duration::from_secs(((lease_secs as u64) / 2).max(60));

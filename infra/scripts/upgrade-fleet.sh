@@ -104,6 +104,8 @@ verify_release() {
 }
 
 source "$(dirname "$0")/fleet-inventory.sh"
+JOURNAL="$(dirname "$0")/journal-memory.sh"
+LIMITS="$(dirname "$0")/unit-limits.sh"
 load_fleet_inventory || exit 2
 if [[ ${#FLEET[@]} -eq 0 ]]; then
   echo "[!] $GOTHAM_FLEET_FILE lists no relay: nothing to upgrade." >&2
@@ -126,8 +128,10 @@ if [[ "$ROLLBACK" == "1" ]]; then
     ssh_ "$host" "sudo test -f $BAK && sudo install -m 0755 $BAK /usr/local/bin/gotham-relay || echo '      no backup for $TAG here, binary left as is'
       D=/etc/systemd/system/$unit.service.d/$dropin
       sudo test -f \$D.bak-before-$TAG && sudo cp \$D.bak-before-$TAG \$D || true
-      /usr/local/bin/gotham-relay run --help | grep -q -- '--mailbox-max-bytes' || sudo sed -i -E 's/[[:space:]]*--mailbox-max-bytes[= ][0-9]+//' \$D
-      sudo systemctl daemon-reload && sudo systemctl restart $unit"
+      /usr/local/bin/gotham-relay run --help | grep -q -- '--mailbox-max-bytes' || sudo sed -i -E 's/[[:space:]]*--mailbox-max-bytes[= ][0-9]+//' \$D"
+    ssh_ "$host" "sudo bash -s -- revert $TAG $unit" < "$JOURNAL"
+    ssh_ "$host" "sudo bash -s -- revert $TAG $unit" < "$LIMITS"
+    ssh_ "$host" "sudo systemctl daemon-reload && sudo systemctl restart $unit"
   done
   echo "[2/2] Verifying the fleet against the backups of $TAG…"
   for entry in "${FLEET[@]}"; do
@@ -237,6 +241,8 @@ for entry in "${FLEET[@]}"; do
   IFS=: read -r host unit dropin dir <<<"$entry"
   echo "    ── $host / $unit"
   scp "${SSH_OPTS[@]}" -q "$TMP/$ASSET" "$USER_AT@$host:/tmp/gotham-relay-new"
+  ssh_ "$host" "sudo bash -s -- apply $TAG $unit" < "$JOURNAL"
+  ssh_ "$host" "sudo bash -s -- apply $TAG $unit" < "$LIMITS"
   ssh_ "$host" "set -e
     got=\$(sha256sum /tmp/gotham-relay-new | cut -d' ' -f1)
     [ \"\$got\" = '$SUM' ] || { echo '      transfer corrupted — aborting'; exit 1; }
@@ -263,8 +269,8 @@ for entry in "${FLEET[@]}"; do
     sudo systemctl daemon-reload
     sudo systemctl restart $unit
     sleep 3
-    systemctl is-active --quiet $unit && echo '      active' || { echo '      FAILED TO START:'; sudo journalctl -u $unit -n 15 --no-pager; exit 1; }
-    sudo journalctl -u $unit -n 40 --no-pager | grep -iE 'replay cache|starting' | tail -2 | sed 's/^/      /'"
+    systemctl is-active --quiet $unit && echo '      active' || { echo '      FAILED TO START:'; sudo journalctl --namespace='*' -u $unit -n 15 --no-pager; exit 1; }
+    sudo journalctl --namespace='*' -u $unit -n 40 --no-pager | grep -iE 'replay cache|starting' | tail -2 | sed 's/^/      /'"
 done
 
 echo "[4/4] Verifying the fleet…"

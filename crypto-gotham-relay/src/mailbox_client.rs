@@ -14,12 +14,14 @@ use snow::TransportState;
 use zeroize::ZeroizeOnDrop;
 
 use crate::transport::{
-    build_mailbox_client_endpoint, noise_initiator_handshake_bound, read_noise_blob_bounded,
-    write_noise_blob, ReadBounds, TransportError,
+    build_mailbox_client_endpoint, connect_relay, noise_initiator_handshake_bound,
+    read_noise_blob_bounded, write_noise_blob, Label, ReadBounds, Service, TransportError,
 };
 
 #[derive(ZeroizeOnDrop)]
 pub struct MailboxClient {
+    #[zeroize(skip)]
+    label: Label,
     #[zeroize(skip)]
     endpoint: Endpoint,
     client_sk: [u8; 32],
@@ -42,10 +44,17 @@ impl MailboxClient {
         sk[31] |= 64;
         Ok(Self {
             endpoint: build_mailbox_client_endpoint()?,
+            label: Label::default(),
             client_sk: sk,
             reply_timeout: DEFAULT_REPLY_TIMEOUT,
             round_limit: DEFAULT_ROUND_LIMIT,
         })
+    }
+
+    #[must_use]
+    pub fn with_label(mut self, label: Label) -> Self {
+        self.label = label;
+        self
     }
 
     #[must_use]
@@ -67,12 +76,8 @@ impl MailboxClient {
     ) -> Result<(Connection, SendStream, RecvStream, TransportState, Vec<u8>), MailboxClientError>
     {
         tokio::time::timeout(self.reply_timeout, async {
-            let conn = self
-                .endpoint
-                .connect(relay_addr, "gotham-relay.local")
-                .map_err(TransportError::Connect)?
-                .await
-                .map_err(TransportError::Connection)?;
+            let conn =
+                connect_relay(&self.endpoint, relay_addr, Service::Mailbox, self.label).await?;
             let (mut send, mut recv) = conn.open_bi().await.map_err(TransportError::Connection)?;
             let (noise, binding) =
                 noise_initiator_handshake_bound(&self.client_sk, relay_pk, &mut send, &mut recv)
@@ -1069,8 +1074,6 @@ mod tests {
         let relay_sk = clamped_sk(&mut rng);
         let policy = MailboxPolicy {
             max_entries_per_source: 2,
-            min_entries_per_hop: 0,
-            min_bytes_per_hop: 0,
             ..MailboxPolicy::default()
         };
         let (addr, relay_pk, store) = spawn_mailbox_relay(relay_sk, policy).await;

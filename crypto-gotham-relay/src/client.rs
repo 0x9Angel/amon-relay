@@ -13,7 +13,7 @@ use rand::{CryptoRng, RngCore};
 use zeroize::ZeroizeOnDrop;
 
 use crate::delay::PoissonScheduler;
-use crate::transport::{build_client_endpoint, forward_packet, TransportError};
+use crate::transport::{build_client_endpoint, forward_packet_as, Label, TransportError};
 
 pub const MAX_PAYLOAD_SIZE: usize = PACKET_SIZE - HEADER_LEN;
 
@@ -38,6 +38,8 @@ pub struct GothamClient {
     #[zeroize(skip)]
     endpoint: Endpoint,
     #[zeroize(skip)]
+    label: Label,
+    #[zeroize(skip)]
     mean_hop_delay_micros: u64,
     #[zeroize(skip)]
     entry_guards: Vec<String>,
@@ -57,9 +59,16 @@ impl GothamClient {
         let endpoint = build_client_endpoint()?;
         Ok(Self {
             endpoint,
+            label: Label::default(),
             mean_hop_delay_micros: SENDER_MEAN_DELAY_MICROS,
             entry_guards: Vec::new(),
         })
+    }
+
+    #[must_use]
+    pub fn with_label(mut self, label: Label) -> Self {
+        self.label = label;
+        self
     }
 
     #[must_use]
@@ -181,12 +190,13 @@ impl GothamClient {
             .map_err(|_| ClientError::BadDirectory("entry kem pk"))?;
 
         let handshake_sk = Self::fresh_handshake_key();
-        forward_packet(
+        forward_packet_as(
             &self.endpoint,
             entry_addr,
             &entry_pk,
             &handshake_sk,
             &packet,
+            self.label,
         )
         .await
         .map_err(ClientError::Transport)?;

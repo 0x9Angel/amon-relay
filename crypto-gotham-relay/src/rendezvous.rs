@@ -14,8 +14,9 @@ use tracing::{debug, info, warn};
 use crate::limits::Timeouts;
 use crate::static_key::StaticKey;
 use crate::transport::{
-    build_rendezvous_client_endpoint, noise_ik_initiator_handshake, noise_ik_responder_handshake,
-    read_noise_frame, write_noise_frame, TransportError,
+    build_rendezvous_client_endpoint, connect_relay, noise_ik_initiator_handshake,
+    noise_ik_responder_handshake, read_noise_frame, write_noise_frame, Label, Service,
+    TransportError,
 };
 
 pub const PUSH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -181,15 +182,25 @@ pub async fn run_rendezvous_client(
     my_sk: StaticKey,
     inbound_tx: mpsc::Sender<Vec<u8>>,
 ) {
+    run_rendezvous_client_as(r_addr, r_pk, my_sk, inbound_tx, Label::Former).await;
+}
+
+pub async fn run_rendezvous_client_as(
+    r_addr: SocketAddr,
+    r_pk: [u8; 32],
+    my_sk: StaticKey,
+    inbound_tx: mpsc::Sender<Vec<u8>>,
+    label: Label,
+) {
     const RETRY: Duration = Duration::from_secs(3);
     loop {
         if inbound_tx.is_closed() || my_sk.is_wiped() {
             return;
         }
-        match rendezvous_session(r_addr, &r_pk, &my_sk, &inbound_tx).await {
-            Ok(()) => debug!(r = %r_addr, "rendezvous session ended; reconnecting"),
+        match rendezvous_session(r_addr, &r_pk, &my_sk, &inbound_tx, label).await {
+            Ok(()) => debug!("rendezvous session ended; reconnecting"),
             Err(TransportError::KeyWiped) => return,
-            Err(e) => warn!(error = ?e, r = %r_addr, "rendezvous session failed; retrying"),
+            Err(e) => warn!(error = %e.kind(), "rendezvous session failed; retrying"),
         }
         if inbound_tx.is_closed() || my_sk.is_wiped() {
             return;
@@ -203,15 +214,16 @@ async fn rendezvous_session(
     r_pk: &[u8; 32],
     my_sk: &StaticKey,
     inbound_tx: &mpsc::Sender<Vec<u8>>,
+    label: Label,
 ) -> Result<(), TransportError> {
     let endpoint = build_rendezvous_client_endpoint()?;
-    let conn = endpoint.connect(r_addr, "gotham-relay.local")?.await?;
+    let conn = connect_relay(&endpoint, r_addr, Service::Rendezvous, label).await?;
     let (mut send, mut recv) = conn.open_bi().await?;
     let mut noise = {
         let sk = my_sk.get().ok_or(TransportError::KeyWiped)?;
         noise_ik_initiator_handshake(&sk, r_pk, &mut send, &mut recv).await?
     };
-    info!(r = %r_addr, "rendezvous tunnel up — inbound now arrives via R");
+    info!("rendezvous tunnel up — inbound now arrives via R");
 
     let _keep_send = send;
     loop {
