@@ -22,12 +22,13 @@ use crypto_gotham::directory::{DirectoryDoc, RelayDescriptor, RelayTier, SignedD
 use crypto_gotham_relay::limits::{
     DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS_PER_SITE, DEFAULT_MAX_CONNECTIONS_PER_SOURCE,
 };
-use crypto_gotham_relay::pool::next_hops::{spawn_refusal_report, NextHops};
+use crypto_gotham_relay::pool::next_hops::{spawn_persistence, spawn_refusal_report, NextHops};
 use crypto_gotham_relay::Relay;
 use ed25519_dalek::SigningKey;
 use serde::Deserialize;
 
 const UPNP_LEASE_SECS: u32 = 3600;
+const NEXT_HOPS_PERSIST_EVERY: Duration = Duration::from_secs(60);
 const REFUSAL_REPORT_EVERY: Duration = Duration::from_secs(60);
 
 fn serve_limits(
@@ -1341,6 +1342,14 @@ async fn main() -> std::io::Result<()> {
                 next_hops.add_own(own);
             }
             spawn_refusal_report(&next_hops, REFUSAL_REPORT_EVERY);
+            let next_hops_store = replay_cache_path.as_deref().map(|p| beside(p, "hops"));
+            if let Some(path) = &next_hops_store {
+                match next_hops.load(path) {
+                    Ok(n) => info!(known = n, "known next hops restored"),
+                    Err(e) => warn!(error = %e, "could not read the known next hops"),
+                }
+                spawn_persistence(&next_hops, path.clone(), NEXT_HOPS_PERSIST_EVERY);
+            }
 
             let gossip_service = build_gossip(
                 gossip,
@@ -1440,6 +1449,12 @@ async fn main() -> std::io::Result<()> {
 
             if let (Some(handle), Some(path)) = (&mailbox_handle, &mailbox_store) {
                 persist_in_background(Arc::clone(handle), path.clone(), "on shutdown").await;
+            }
+
+            if let Some(path) = &next_hops_store {
+                if let Err(e) = next_hops.save_if_changed(path, &mut String::new()) {
+                    warn!(error = %e, "could not keep the known next hops on shutdown");
+                }
             }
 
             match relay.lock().await.persist_replay() {

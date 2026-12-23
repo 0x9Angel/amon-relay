@@ -14,10 +14,12 @@ seizure of that machine would expose.
 
 At the default log level, a relay records **no user IP addresses** and **no
 message content**. What it holds that matters is the mailbox: sealed envelopes
-waiting to be collected, on disk, for up to 7 days. It also keeps its replay-protection set on disk — opaque
-per-packet MACs with timestamps, the last few minutes only, owner-readable —
-so a restart does not reopen the replay window. See "Replay protection" below
-for exactly what that file does and does not say.
+waiting to be collected, on disk, for up to 7 days. It also keeps two small
+files, readable by their owner only, so that a restart does not weaken it: its
+replay-protection set — opaque per-packet MACs, each with the hour it passed,
+for one day at most — and the addresses of the other relays it reached in the
+last 7 days, each with the day. See "Replay protection" and "Known relays"
+below for exactly what those files do and do not say.
 
 ## Logs
 
@@ -95,8 +97,11 @@ Your two real levers are:
 
 The relay keeps a bounded, time-limited set of recently seen packet identifiers
 to reject replays (`replay.rs`). Each entry is the packet's 16-byte per-hop MAC
-and the second it was seen. Nothing else: no address, no size, no next hop, no
-content. Entries expire after `--replay-ttl-secs` (300 by default).
+and when it was seen: to the second in memory, to the hour, rounded up, on disk.
+Nothing else: no address, no size, no next hop, no content. Entries expire after
+`--replay-ttl-secs` (86400 by default, one day), or sooner when `--replay-size`
+newer packets have passed: the oldest leaves first, and a full set never refuses
+a new packet.
 
 **As of this version the installers keep that set on disk**, at
 `--replay-cache-path` (`/opt/gotham/state/replay.bin` on Linux). This is a
@@ -109,19 +114,33 @@ captured before the restart and replayed after it was accepted as new. Replay
 detection that stops working across restarts is not replay detection, and the
 restarts are not something an attacker has to cause; they happen on their own.
 
-What the file is, and is not: it is a list of opaque 16-byte values with
-timestamps, covering at most the last few minutes, owner-only (`0600`), written
-atomically, and read once at start. It does record that *some* packet passed
-through this relay at a given second. It does not record whose, from where, or
-to where — the MAC is not linkable to a sender, a recipient or a message by
-anyone who does not already hold the packet. On a seized machine it says "this
-relay carried traffic at these seconds", which the fact of running a relay
-already says.
+What the file is, and is not: it is a list of opaque 16-byte values, each with
+the hour it passed, covering at most the last day, owner-only (`0600`), written
+atomically at most every ten minutes and at shutdown, and read once at start. It
+does record that *some* packet passed through this relay in a given hour. It does
+not record whose, from where, or to where — the MAC is not linkable to a sender,
+a recipient or a message by anyone who does not already hold the packet. On a
+seized machine it says "this relay carried traffic in these hours", which the
+fact of running a relay already says.
 
 If you would rather hold nothing at all at rest, drop `--replay-cache-path`
 from the service definition. The relay then logs, once at start, that its
 replay protection will not survive a restart. That is the trade you are
 making, and it is yours to make.
+
+## Known relays
+
+A relay limits how often it dials an address that has never answered as a relay,
+so it remembers those that have (`pool/next_hops.rs`): 7 days, 1024 at most, 4
+per host. With `--replay-cache-path` the list is also written beside the replay
+set, in a second file whose name ends in `.hops`, owner-only: one address and one
+day per line, nothing finer. Without it, a relay that has just restarted could be
+kept from the other relays by a flood of packets that name false addresses.
+
+These are the addresses of relays, or of any server that a packet or a reply
+block made this relay reach, and most of them are in the public directory
+already. The address of an app is not among them: a relay does not dial apps,
+whose replies come down a tunnel that they opened themselves.
 
 ## What we deliberately do not do
 
@@ -132,9 +151,9 @@ making, and it is yours to make.
 ## If you want less
 
 You can run a relay with the mailbox disabled. It will still forward traffic and
-still be useful, and it will hold nothing at rest beyond its own keys and the
-replay set described above — drop `--replay-cache-path` too and it is the keys
-alone. If storing other people's encrypted mail on your disk is not something
+still be useful, and it will hold nothing at rest beyond its own keys, the
+replay set and the known relays described above — drop `--replay-cache-path` too
+and it is the keys alone. If storing other people's encrypted mail on your disk is not something
 you are comfortable with, this is the honest option and nobody will think less
 of you for it.
 

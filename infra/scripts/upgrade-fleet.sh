@@ -240,6 +240,7 @@ echo "[3/4] Upgrading, one relay at a time…"
 for entry in "${FLEET[@]}"; do
   IFS=: read -r host unit dropin dir <<<"$entry"
   echo "    ── $host / $unit"
+  units=$(printf '%s\n' "${FLEET[@]}" | grep -c "^$host:")
   scp "${SSH_OPTS[@]}" -q "$TMP/$ASSET" "$USER_AT@$host:/tmp/gotham-relay-new"
   ssh_ "$host" "sudo bash -s -- apply $TAG $unit" < "$JOURNAL"
   ssh_ "$host" "sudo bash -s -- apply $TAG $unit" < "$LIMITS"
@@ -261,6 +262,18 @@ for entry in "${FLEET[@]}"; do
       [ \"\$(sudo grep -c -- '--replay-cache-path' \$D)\" = '1' ] || { echo '      flag added more than once — aborting'; exit 1; }
     fi
     sudo sed -i -E 's/--replay-ttl-secs([= ])300([^0-9]|\$)/--replay-ttl-secs\\186400\\2/' \$D
+    kb=\$(awk '/^MemTotal:/ { print \$2 }' \${MEMINFO:-/proc/meminfo})
+    size=250000
+    if [ \$kb -ge 1835008 ]; then size=500000; fi
+    if [ \$kb -ge 3670016 ]; then size=1000000; fi
+    size=\$((size / $units))
+    if sudo grep -q -- '--replay-size' \$D; then
+      sudo sed -i -E \"s/--replay-size([= ])[0-9]+/--replay-size\\\\1\$size/\" \$D
+    else
+      sudo sed -i \"s|gotham-relay run |gotham-relay run --replay-size \$size |\" \$D
+    fi
+    sudo grep -q -E -- \"--replay-size[= ]\$size\" \$D || { echo '      could not set --replay-size — aborting'; exit 1; }
+    echo \"      remembers the last \$size packets (\$((kb / 1024)) MB of memory, $units relay(s) on this machine)\"
     if ! sudo grep -q -- '--strict-header-v3' \$D; then
       sudo sed -i 's|gotham-relay run |gotham-relay run --strict-header-v3 |' \$D
       sudo grep -q -- '--strict-header-v3' \$D || { echo '      could not add --strict-header-v3 — aborting'; exit 1; }

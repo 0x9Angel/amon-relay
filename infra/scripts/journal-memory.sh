@@ -92,7 +92,7 @@ text_logs() {
   local file
   for file in /var/log/syslog /var/log/syslog.* /var/log/daemon.log /var/log/daemon.log.* /var/log/messages /var/log/messages-*; do
     [[ -f "$file" ]] || continue
-    if (( $(zcat -f -- "$file" | grep -cE -- "$SYSLOG_LINE" || true) > 0 )); then
+    if (( $(zcat -f -- "$file" | LC_ALL=C grep -a -cE -- "$SYSLOG_LINE" || true) > 0 )); then
       printf '%s\n' "$file"
     fi
   done
@@ -129,7 +129,7 @@ erase_old() {
   for file in "${journals[@]}"; do echo "  delete  $file"; done
   echo "Text logs that hold lines of these services (only those lines are removed):"
   for file in "${texts[@]}"; do
-    echo "  rewrite $file ($(zcat -f -- "$file" | grep -cE -- "$SYSLOG_LINE") lines)"
+    echo "  rewrite $file ($(zcat -f -- "$file" | LC_ALL=C grep -a -cE -- "$SYSLOG_LINE") lines)"
   done
   echo "Files written by coturn:"
   for file in "${coturn[@]}"; do echo "  delete  $file"; done
@@ -143,9 +143,9 @@ erase_old() {
   for file in "${texts[@]}"; do
     tmp="$(mktemp "$file.XXXXXX")"
     if [[ "$file" == *.gz ]]; then
-      { zcat -- "$file" | grep -vE -- "$SYSLOG_LINE" || true; } | gzip > "$tmp"
+      { zcat -- "$file" | LC_ALL=C grep -a -vE -- "$SYSLOG_LINE" || true; } | gzip > "$tmp"
     else
-      grep -vE -- "$SYSLOG_LINE" "$file" > "$tmp" || true
+      LC_ALL=C grep -a -vE -- "$SYSLOG_LINE" "$file" > "$tmp" || true
     fi
     cat "$tmp" > "$file"
     rm -f "$tmp"

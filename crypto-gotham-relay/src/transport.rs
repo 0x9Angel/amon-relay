@@ -65,6 +65,13 @@ where
     })
 }
 
+fn through_the_mixnet(next_hops: &NextHops, hop: Option<std::net::IpAddr>) -> Depositor {
+    match hop {
+        Some(ip) if !next_hops.knows(ip) => Depositor::Stranger(ip),
+        hop => Depositor::Mixnet(hop),
+    }
+}
+
 pub fn make_mailbox_deposit_handler(
     host_sk: [u8; 32],
     mailbox: Arc<Mutex<Mailbox>>,
@@ -130,15 +137,13 @@ pub fn make_mailbox_service_handler_within(
                 ttl_secs,
             }) => {
                 let mailbox = Arc::clone(&mailbox);
+                let depositor = through_the_mixnet(&next_hops, hop);
                 tokio::spawn(async move {
                     let now = now_unix();
-                    let deposited = mailbox.lock().await.deposit_from(
-                        Depositor::Mixnet(hop),
-                        id,
-                        sealed,
-                        now,
-                        ttl_secs,
-                    );
+                    let deposited = mailbox
+                        .lock()
+                        .await
+                        .deposit_from(depositor, id, sealed, now, ttl_secs);
                     if let Err(e) = deposited {
                         debug!(?e, "mixnet mailbox deposit refused");
                     }
@@ -1475,7 +1480,7 @@ pub async fn forward_packet_as(
 }
 
 fn spawn_replay_persistence(relay: Arc<Mutex<Relay>>) {
-    const INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+    const INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
     tokio::spawn(async move {
         if !relay.lock().await.persists_replay() {
             return;
@@ -1484,7 +1489,7 @@ fn spawn_replay_persistence(relay: Arc<Mutex<Relay>>) {
         loop {
             ticker.tick().await;
             let Some((buf, path)) = relay.lock().await.encode_replay() else {
-                return;
+                continue;
             };
             let written = tokio::task::spawn_blocking(move || {
                 crate::replay::persist::write_encoded(&buf, &path)
@@ -1492,7 +1497,10 @@ fn spawn_replay_persistence(relay: Arc<Mutex<Relay>>) {
             .await;
             match written {
                 Ok(Ok(n)) => debug!(entries = n, "replay cache persisted"),
-                Ok(Err(e)) => warn!(error = %e, "could not persist the replay cache"),
+                Ok(Err(e)) => {
+                    relay.lock().await.replay_not_written();
+                    warn!(error = %e, "could not persist the replay cache");
+                }
                 Err(e) => warn!(error = %e, "replay persistence task panicked"),
             }
         }
@@ -3042,6 +3050,42 @@ pub(crate) mod tests {
             Err(crypto_gotham::mailbox::DepositError::QuotaExceeded),
             "and depositing directly as well buys it no second share"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_host_that_keeps_mail_gives_an_address_it_never_dialled_the_strangers_part() {
+        init_crypto_provider();
+        let mut rng = rng();
+        let host_sk = clamped(0x50);
+        let host_pk = PublicKey::from(&StaticSecret::from(host_sk)).to_bytes();
+        let mailbox = Arc::new(Mutex::new(Mailbox::new(
+            crypto_gotham::mailbox::MailboxPolicy {
+                keep_waiting_mail: true,
+                max_total_msgs: 16,
+                ..crypto_gotham::mailbox::MailboxPolicy::default()
+            },
+        )));
+        let next_hops = Arc::new(NextHops::public_only());
+        let handler = make_mailbox_service_handler_within(
+            host_sk,
+            Arc::clone(&mailbox),
+            false,
+            Arc::clone(&next_hops),
+        )
+        .unwrap();
+
+        let stranger: IpAddr = "203.0.113.9".parse().unwrap();
+        for n in 0..10u8 {
+            handler(Some(stranger), framed_deposit(&mut rng, host_pk, [n; 32]));
+        }
+        assert_eq!(total_once_settled(&mailbox).await, 2);
+
+        let relay: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        next_hops.handshaken(relay, None);
+        for n in 10..20u8 {
+            handler(Some(relay.ip()), framed_deposit(&mut rng, host_pk, [n; 32]));
+        }
+        assert_eq!(total_once_settled(&mailbox).await, 6);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

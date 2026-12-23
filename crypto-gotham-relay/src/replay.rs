@@ -11,10 +11,21 @@ pub enum ReplayCheck {
 }
 
 pub struct ReplayCache {
-    map: HashMap<[u8; 16], Instant>,
-    queue: VecDeque<([u8; 16], Instant)>,
+    map: HashMap<[u8; 16], u32>,
+    queue: VecDeque<([u8; 16], u32)>,
+    origin: Instant,
     ttl: Duration,
     max_size: usize,
+    dirty: bool,
+}
+
+const FILE_TIME_STEP_SECS: u64 = 3600;
+
+fn as_written(now_unix: u64, age_secs: u64) -> u64 {
+    now_unix
+        .saturating_sub(age_secs)
+        .div_ceil(FILE_TIME_STEP_SECS)
+        .saturating_mul(FILE_TIME_STEP_SECS)
 }
 
 impl ReplayCache {
@@ -23,14 +34,26 @@ impl ReplayCache {
         Self {
             map: HashMap::with_capacity(max_size / 8),
             queue: VecDeque::with_capacity(max_size / 8),
+            origin: Instant::now(),
             ttl,
             max_size,
+            dirty: false,
         }
     }
 
+    fn stamp(&self, now: Instant) -> u32 {
+        let since = now.saturating_duration_since(self.origin).as_secs();
+        u32::try_from(self.ttl.as_secs().saturating_add(since)).unwrap_or(u32::MAX)
+    }
+
+    fn age_secs(&self, now: u32, then: u32) -> u64 {
+        u64::from(now.saturating_sub(then))
+    }
+
     fn sweep_expired(&mut self, now: Instant) {
+        let now = self.stamp(now);
         while let Some(&(_, ts)) = self.queue.front() {
-            if now.duration_since(ts) > self.ttl {
+            if self.age_secs(now, ts) > self.ttl.as_secs() {
                 if let Some((k, _)) = self.queue.pop_front() {
                     self.map.remove(&k);
                 }
@@ -40,18 +63,23 @@ impl ReplayCache {
         }
     }
 
-    pub fn check_and_insert_at(&mut self, key: [u8; 16], now: Instant) -> ReplayCheck {
-        self.sweep_expired(now);
-        if self.map.contains_key(&key) {
-            return ReplayCheck::Replay;
-        }
+    fn push(&mut self, key: [u8; 16], stamp: u32) {
         if self.map.len() >= self.max_size {
             if let Some((old_k, _)) = self.queue.pop_front() {
                 self.map.remove(&old_k);
             }
         }
-        self.map.insert(key, now);
-        self.queue.push_back((key, now));
+        self.map.insert(key, stamp);
+        self.queue.push_back((key, stamp));
+    }
+
+    pub fn check_and_insert_at(&mut self, key: [u8; 16], now: Instant) -> ReplayCheck {
+        self.sweep_expired(now);
+        if self.map.contains_key(&key) {
+            return ReplayCheck::Replay;
+        }
+        self.push(key, self.stamp(now));
+        self.dirty = true;
         ReplayCheck::Fresh
     }
 
@@ -59,15 +87,21 @@ impl ReplayCache {
         self.check_and_insert_at(key, Instant::now())
     }
 
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
     #[must_use]
     pub fn snapshot_at(&self, now: Instant, now_unix: u64) -> Vec<([u8; 16], u64)> {
+        let now = self.stamp(now);
         self.queue
             .iter()
-            .filter(|(_, ts)| now.duration_since(*ts) <= self.ttl)
-            .map(|(k, ts)| {
-                let age = now.duration_since(*ts).as_secs();
-                (*k, now_unix.saturating_sub(age))
-            })
+            .filter(|(_, ts)| self.age_secs(now, *ts) <= self.ttl.as_secs())
+            .map(|(k, ts)| (*k, as_written(now_unix, self.age_secs(now, *ts))))
             .collect()
     }
 
@@ -75,15 +109,23 @@ impl ReplayCache {
     pub fn encode_into(&self, now: Instant, now_unix: u64, magic: &[u8], record: usize) -> Vec<u8> {
         let mut buf = Vec::with_capacity(magic.len() + self.queue.len() * record);
         buf.extend_from_slice(magic);
+        let now = self.stamp(now);
         for (key, ts) in &self.queue {
-            let elapsed = now.duration_since(*ts);
-            if elapsed > self.ttl {
+            let elapsed = self.age_secs(now, *ts);
+            if elapsed > self.ttl.as_secs() {
                 continue;
             }
+            let seen = as_written(now_unix, elapsed);
             buf.extend_from_slice(key);
-            buf.extend_from_slice(&now_unix.saturating_sub(elapsed.as_secs()).to_be_bytes());
+            buf.extend_from_slice(&seen.to_be_bytes());
         }
         buf
+    }
+
+    pub fn reserve(&mut self, more: usize) {
+        let more = more.min(self.max_size.saturating_sub(self.map.len()));
+        self.map.reserve(more);
+        self.queue.reserve(more);
     }
 
     pub fn restore_at(
@@ -92,29 +134,27 @@ impl ReplayCache {
         now: Instant,
         now_unix: u64,
     ) -> usize {
-        let mut adopted = Vec::with_capacity(entries.len());
+        self.restore_from(entries.iter().copied(), now, now_unix)
+    }
+
+    fn restore_from(
+        &mut self,
+        entries: impl Iterator<Item = ([u8; 16], u64)>,
+        now: Instant,
+        now_unix: u64,
+    ) -> usize {
+        let stamp = self.stamp(now);
+        let before = self.map.len();
         for (key, ts) in entries {
-            let age = Duration::from_secs(now_unix.saturating_sub(*ts));
-            if age > self.ttl {
+            let age = now_unix.saturating_sub(ts);
+            if age > self.ttl.as_secs() || self.map.contains_key(&key) {
                 continue;
             }
-            adopted.push((*key, now.checked_sub(age).unwrap_or(now)));
+            let age = u32::try_from(age).unwrap_or(u32::MAX);
+            self.push(key, stamp.saturating_sub(age));
         }
-        adopted.sort_by_key(|(_, ts)| *ts);
-        let mut seen: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
-        adopted.retain(|(key, _)| !self.map.contains_key(key) && seen.insert(*key));
-        let room = self.max_size.saturating_sub(self.map.len());
-        let skip = adopted.len().saturating_sub(room);
-        let mut count = 0;
-        for (key, ts) in adopted.into_iter().skip(skip) {
-            if self.map.len() >= self.max_size {
-                break;
-            }
-            self.map.insert(key, ts);
-            self.queue.push_back((key, ts));
-            count += 1;
-        }
-        count
+        self.queue.make_contiguous().sort_by_key(|(_, ts)| *ts);
+        self.map.len() - before
     }
 
     #[must_use]
@@ -130,7 +170,7 @@ impl ReplayCache {
 
 pub mod persist {
     use super::ReplayCache;
-    use std::io::Write as _;
+    use std::io::{Read as _, Write as _};
     use std::path::Path;
     use std::time::Instant;
 
@@ -156,6 +196,11 @@ pub mod persist {
     }
 
     pub fn write_encoded(buf: &[u8], path: &Path) -> std::io::Result<usize> {
+        write_private(buf, path)?;
+        Ok(buf.len().saturating_sub(MAGIC.len()) / RECORD)
+    }
+
+    pub(crate) fn write_private(buf: &[u8], path: &Path) -> std::io::Result<()> {
         static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -178,7 +223,7 @@ pub mod persist {
             f.sync_all()?;
         }
         std::fs::rename(&tmp, path)?;
-        Ok(buf.len().saturating_sub(MAGIC.len()) / RECORD)
+        Ok(())
     }
 
     pub fn save(cache: &ReplayCache, path: &Path) -> std::io::Result<usize> {
@@ -186,37 +231,33 @@ pub mod persist {
     }
 
     pub fn load(cache: &mut ReplayCache, path: &Path) -> std::io::Result<usize> {
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
+        let file = match std::fs::File::open(path) {
+            Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(e) => return Err(e),
         };
-        if bytes.len() < MAGIC.len() || &bytes[..MAGIC.len()] != MAGIC {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "replay cache: bad magic",
-            ));
+        let broken = |why| std::io::Error::new(std::io::ErrorKind::InvalidData, why);
+        let len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+        let mut reader = std::io::BufReader::new(file);
+        let mut magic = [0u8; MAGIC.len()];
+        if len < MAGIC.len() || reader.read_exact(&mut magic).is_err() || &magic != MAGIC {
+            return Err(broken("replay cache: bad magic"));
         }
-        let body = &bytes[MAGIC.len()..];
-        if body.len() % RECORD != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "replay cache: truncated record",
-            ));
+        if !(len - MAGIC.len()).is_multiple_of(RECORD) {
+            return Err(broken("replay cache: truncated record"));
         }
-        let entries: Vec<([u8; 16], u64)> = body
-            .as_chunks::<RECORD>()
-            .0
-            .iter()
-            .map(|c| {
-                let mut key = [0u8; 16];
-                key.copy_from_slice(&c[..16]);
-                let mut ts = [0u8; 8];
-                ts.copy_from_slice(&c[16..]);
-                (key, u64::from_be_bytes(ts))
-            })
-            .collect();
-        Ok(cache.restore_at(&entries, Instant::now(), now_unix()))
+        let records = (len - MAGIC.len()) / RECORD;
+        cache.reserve(records);
+        let entries = (0..records).map_while(|_| {
+            let mut c = [0u8; RECORD];
+            reader.read_exact(&mut c).ok()?;
+            let mut key = [0u8; 16];
+            key.copy_from_slice(&c[..16]);
+            let mut ts = [0u8; 8];
+            ts.copy_from_slice(&c[16..]);
+            Some((key, u64::from_be_bytes(ts)))
+        });
+        Ok(cache.restore_from(entries, Instant::now(), now_unix()))
     }
 }
 
@@ -553,5 +594,47 @@ mod persistence_second_pass_tests {
         let mut back = ReplayCache::new(5000, Duration::from_secs(300));
         assert_eq!(persist::load(&mut back, &path).unwrap(), 5000);
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod size_and_time_tests {
+    use super::*;
+
+    fn key(n: u32) -> [u8; 16] {
+        let mut k = [0u8; 16];
+        k[..4].copy_from_slice(&n.to_le_bytes());
+        k
+    }
+
+    #[test]
+    fn a_full_memory_never_refuses_a_fresh_packet() {
+        let mut cache = ReplayCache::new(1_000, Duration::from_secs(86_400));
+        for n in 0..10_000 {
+            assert_eq!(cache.check_and_insert(key(n)), ReplayCheck::Fresh);
+        }
+        assert_eq!(cache.len(), 1_000);
+    }
+
+    #[test]
+    fn the_file_says_the_hour_and_nothing_finer() {
+        let mut cache = ReplayCache::new(10, Duration::from_secs(86_400));
+        let start = Instant::now();
+        let _ = cache.check_and_insert_at(key(1), start);
+        let buf = cache.encode_into(start, 1_000_000_123, b"", 24);
+        let seen = u64::from_be_bytes(buf[16..].try_into().unwrap());
+        assert_eq!(seen, 1_000_000_800);
+        let mut again = ReplayCache::new(10, Duration::from_secs(86_400));
+        assert_eq!(again.restore_at(&[(key(1), seen)], start, 1_000_000_123), 1);
+    }
+
+    #[test]
+    fn it_asks_to_be_written_only_after_something_new() {
+        let mut cache = ReplayCache::new(10, Duration::from_secs(86_400));
+        assert!(!cache.take_dirty());
+        let _ = cache.check_and_insert(key(1));
+        assert!(cache.take_dirty());
+        let _ = cache.check_and_insert(key(1));
+        assert!(!cache.take_dirty());
     }
 }

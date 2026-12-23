@@ -46,7 +46,10 @@ Three flags decide whether the relay is any use rather than merely running.
   live network does not route today.
 - **`--replay-cache-path`** keeps the replay set across restarts. Without it a
   restart forgets every packet seen, and a packet captured earlier and replayed
-  afterwards is accepted as fresh.
+  afterwards is accepted as fresh. It is written at most every ten minutes and at
+  shutdown. Beside it, a second file named `<replay cache>.hops` keeps the
+  addresses of the relays reached in the last 7 days, each with the day, so that
+  a restarted relay still knows the others.
 - **Do not pass `--delay-micros`.** The unit in `deploy/` below still pins it to
   20 ms, which sits under the jitter of an ordinary internet path: the hold costs
   latency and buys no mixing at all. The binary's own default — 500 ms per hop —

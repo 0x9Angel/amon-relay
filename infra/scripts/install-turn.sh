@@ -350,6 +350,7 @@ fi
 echo "▸ Writing ${CONF}…"
 if [[ -f "${CONF}" ]]; then
   cp -pn "${CONF}" "${CONF}.bak-first"
+  cp -p "${CONF}" "${CONF}.bak-last"
 fi
 (umask 077 && write_config "${SECRET}" > "${CONF}")
 chmod 640 "${CONF}"
@@ -365,8 +366,8 @@ if [[ -f "${JOURNAL}" ]]; then
     echo "[!] coturn does not start with its journal in memory: that setting is taken back."
     bash "${JOURNAL}" revert turn coturn
     if ! systemctl restart coturn; then
-      if [[ -f "${CONF}.bak-first" ]]; then
-        cp -p "${CONF}.bak-first" "${CONF}"
+      if [[ -f "${CONF}.bak-last" ]]; then
+        cp -p "${CONF}.bak-last" "${CONF}"
         systemctl restart coturn
         echo "[!] coturn does not start with the new ${CONF}: the one from before is back and serves the calls." >&2
       fi

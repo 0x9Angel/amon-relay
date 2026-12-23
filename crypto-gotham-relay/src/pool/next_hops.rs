@@ -3,10 +3,12 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crypto_gotham::enroll::is_public_address;
+use crypto_gotham::source::SourceKey;
 use tracing::warn;
 
 pub const UNPROVEN_WINDOW: Duration = Duration::from_secs(60);
@@ -14,7 +16,9 @@ pub const UNPROVEN_PER_ADDRESS: u32 = 6;
 pub const UNPROVEN_PER_ADDRESS_ALL_SOURCES: u32 = 60;
 pub const UNPROVEN_PER_SOURCE: u32 = 30;
 pub const UNPROVEN_TOTAL: u32 = 240;
-const PROVEN_TTL: Duration = Duration::from_secs(24 * 3600);
+pub const UNPROVEN_OWN_RESERVE: u32 = 60;
+const DAY_SECS: u64 = 86_400;
+const PROVEN_TTL: Duration = Duration::from_secs(7 * DAY_SECS);
 const PROVEN_CAP: usize = 1024;
 const PROVEN_PER_HOST: usize = 4;
 
@@ -43,17 +47,61 @@ enum Reach {
 struct State {
     own: Vec<SocketAddr>,
     refused: RefusedHops,
-    proven: HashMap<SocketAddr, Instant>,
+    proven: HashMap<SocketAddr, Proven>,
     spent: Spent,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Proven {
+    since: Instant,
+    age: Duration,
+}
+
+impl Proven {
+    fn age_at(self, now: Instant) -> Duration {
+        self.age
+            .saturating_add(now.saturating_duration_since(self.since))
+    }
+
+    fn holds_at(self, now: Instant) -> bool {
+        self.age_at(now) < PROVEN_TTL
+    }
+}
+
+impl State {
+    fn proves(&self, addr: &SocketAddr, now: Instant) -> bool {
+        self.proven.get(addr).is_some_and(|p| p.holds_at(now))
+    }
+
+    fn remember(&mut self, addr: SocketAddr, proven: Proven, now: Instant) {
+        if !self.proven.contains_key(&addr) {
+            let host = host_of(addr.ip());
+            let of_host = |other: &SocketAddr| host_of(other.ip()) == host;
+            let crowded = self.proven.keys().filter(|a| of_host(a)).count() >= PROVEN_PER_HOST;
+            if crowded || self.proven.len() >= PROVEN_CAP {
+                let oldest = self
+                    .proven
+                    .iter()
+                    .filter(|(a, _)| !crowded || of_host(a))
+                    .max_by_key(|(_, p)| p.age_at(now))
+                    .map(|(a, _)| *a);
+                if let Some(oldest) = oldest {
+                    self.proven.remove(&oldest);
+                }
+            }
+        }
+        self.proven.insert(addr, proven);
+    }
 }
 
 #[derive(Debug, Default)]
 struct Spent {
     since: Option<Instant>,
     total: u32,
-    by_address: HashMap<(Option<IpAddr>, IpAddr), u32>,
+    outside: u32,
+    by_address: HashMap<(Option<SourceKey>, IpAddr), u32>,
     by_address_all: HashMap<IpAddr, u32>,
-    by_source: HashMap<IpAddr, u32>,
+    by_source: HashMap<SourceKey, u32>,
 }
 
 #[derive(Debug)]
@@ -172,13 +220,9 @@ impl NextHops {
         now: Instant,
     ) -> Result<(), Refusal> {
         let addr = canonical(addr);
-        let source = source.map(|ip| ip.to_canonical());
+        let source = source.map(SourceKey::of);
         let mut state = self.lock();
-        if state
-            .proven
-            .get(&addr)
-            .is_some_and(|seen| now.saturating_duration_since(*seen) < PROVEN_TTL)
-        {
+        if state.proves(&addr, now) {
             return Ok(());
         }
         let spent = &mut state.spent;
@@ -198,9 +242,10 @@ impl NextHops {
             .unwrap_or(0);
         let at_address_all = spent.by_address_all.get(&addr.ip()).copied().unwrap_or(0);
         let from_source = source
-            .and_then(|ip| spent.by_source.get(&ip).copied())
+            .and_then(|key| spent.by_source.get(&key).copied())
             .unwrap_or(0);
         if spent.total >= UNPROVEN_TOTAL
+            || (source.is_some() && spent.outside >= UNPROVEN_TOTAL - UNPROVEN_OWN_RESERVE)
             || at_address >= UNPROVEN_PER_ADDRESS
             || at_address_all >= UNPROVEN_PER_ADDRESS_ALL_SOURCES
             || from_source >= UNPROVEN_PER_SOURCE
@@ -211,8 +256,9 @@ impl NextHops {
         spent.total += 1;
         spent.by_address.insert((source, addr.ip()), at_address + 1);
         spent.by_address_all.insert(addr.ip(), at_address_all + 1);
-        if let Some(ip) = source {
-            spent.by_source.insert(ip, from_source + 1);
+        if let Some(key) = source {
+            spent.outside += 1;
+            spent.by_source.insert(key, from_source + 1);
         }
         Ok(())
     }
@@ -223,47 +269,128 @@ impl NextHops {
 
     fn handshaken_at(&self, addr: SocketAddr, source: Option<IpAddr>, now: Instant) {
         let addr = canonical(addr);
+        let source = source.map(SourceKey::of);
         let mut state = self.lock();
-        let was_proven = state
-            .proven
-            .get(&addr)
-            .is_some_and(|seen| now.saturating_duration_since(*seen) < PROVEN_TTL);
-        if !was_proven {
+        if !state.proves(&addr, now) {
             let spent = &mut state.spent;
             spent.total = spent.total.saturating_sub(1);
-            let source = source.map(|ip| ip.to_canonical());
             if let Some(n) = spent.by_address.get_mut(&(source, addr.ip())) {
                 *n = n.saturating_sub(1);
             }
             if let Some(n) = spent.by_address_all.get_mut(&addr.ip()) {
                 *n = n.saturating_sub(1);
             }
-            if let Some(n) = source.and_then(|ip| spent.by_source.get_mut(&ip)) {
-                *n = n.saturating_sub(1);
-            }
-        }
-        if !state.proven.contains_key(&addr) {
-            let host = host_of(addr.ip());
-            let of_host = |other: &SocketAddr| host_of(other.ip()) == host;
-            let crowded = state.proven.keys().filter(|a| of_host(a)).count() >= PROVEN_PER_HOST;
-            if crowded || state.proven.len() >= PROVEN_CAP {
-                let oldest = state
-                    .proven
-                    .iter()
-                    .filter(|(a, _)| !crowded || of_host(a))
-                    .min_by_key(|(_, seen)| **seen)
-                    .map(|(a, _)| *a);
-                if let Some(oldest) = oldest {
-                    state.proven.remove(&oldest);
+            if let Some(key) = source {
+                spent.outside = spent.outside.saturating_sub(1);
+                if let Some(n) = spent.by_source.get_mut(&key) {
+                    *n = n.saturating_sub(1);
                 }
             }
         }
-        state.proven.insert(addr, now);
+        state.remember(
+            addr,
+            Proven {
+                since: now,
+                age: Duration::ZERO,
+            },
+            now,
+        );
+    }
+
+    #[must_use]
+    pub fn knows(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        let now = Instant::now();
+        self.lock()
+            .proven
+            .iter()
+            .any(|(addr, p)| addr.ip() == ip && p.holds_at(now))
+    }
+
+    fn encode_at(&self, now: Instant, now_unix: u64) -> String {
+        let mut lines: Vec<String> = self
+            .lock()
+            .proven
+            .iter()
+            .filter(|(_, p)| p.holds_at(now))
+            .map(|(addr, p)| {
+                let day = now_unix.saturating_sub(p.age_at(now).as_secs()) / DAY_SECS;
+                format!("{addr} {day}\n")
+            })
+            .collect();
+        lines.sort_unstable();
+        lines.concat()
+    }
+
+    fn restore_at(&self, text: &str, now: Instant, now_unix: u64) -> usize {
+        let today = now_unix / DAY_SECS;
+        let mut count = 0;
+        for line in text.lines().take(PROVEN_CAP) {
+            let Some((addr, day)) = line.split_once(' ') else {
+                continue;
+            };
+            let (Ok(addr), Ok(day)) = (addr.parse::<SocketAddr>(), day.parse::<u64>()) else {
+                continue;
+            };
+            let addr = canonical(addr);
+            let proven = Proven {
+                since: now,
+                age: Duration::from_secs(today.saturating_sub(day).saturating_mul(DAY_SECS)),
+            };
+            if proven.holds_at(now) && self.reaches(addr, None) {
+                self.lock().remember(addr, proven, now);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn load(&self, path: &Path) -> std::io::Result<usize> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Ok(self.restore_at(&text, Instant::now(), unix_now())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn save_if_changed(&self, path: &Path, written: &mut String) -> std::io::Result<()> {
+        let text = self.encode_at(Instant::now(), unix_now());
+        if text != *written {
+            crate::replay::persist::write_private(text.as_bytes(), path)?;
+            *written = text;
+        }
+        Ok(())
     }
 
     pub fn take_refused(&self) -> RefusedHops {
         std::mem::take(&mut self.lock().refused)
     }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+pub fn spawn_persistence(hops: &Arc<NextHops>, path: PathBuf, every: Duration) {
+    let every = every.max(Duration::from_millis(1));
+    let hops = Arc::downgrade(hops);
+    tokio::spawn(async move {
+        let mut written = String::new();
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let Some(hops) = hops.upgrade() else {
+                return;
+            };
+            if let Err(e) = hops.save_if_changed(&path, &mut written) {
+                warn!(error = %e, "could not keep the known next hops");
+            }
+        }
+    });
 }
 
 pub fn spawn_refusal_report(hops: &Arc<NextHops>, every: Duration) {
@@ -540,7 +667,10 @@ mod tests {
                 hops.admit_dial_at(silent(2000 + n), sender, start).is_ok()
             })
             .count();
-        assert_eq!(others, (UNPROVEN_TOTAL - UNPROVEN_PER_SOURCE - 1) as usize);
+        assert_eq!(
+            others,
+            (UNPROVEN_TOTAL - UNPROVEN_OWN_RESERVE - UNPROVEN_PER_SOURCE - 1) as usize
+        );
     }
 
     #[test]
@@ -573,5 +703,87 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn what_strangers_name_leaves_the_relay_its_own_dials() {
+        let hops = NextHops::public_only();
+        let start = Instant::now();
+        let silent = |n: u32| at(&format!("93.184.{}.{}:443", n / 250, 1 + n % 250));
+        let admitted = (0..240u32)
+            .filter(|&n| {
+                let sender = from(&format!("9.9.0.{}", 1 + n / 30));
+                hops.admit_dial_at(silent(n), sender, start).is_ok()
+            })
+            .count();
+        assert_eq!(admitted as u32, UNPROVEN_TOTAL - UNPROVEN_OWN_RESERVE);
+        for n in 0..UNPROVEN_OWN_RESERVE {
+            assert_eq!(hops.admit_dial_at(silent(1000 + n), None, start), Ok(()));
+        }
+    }
+
+    #[test]
+    fn the_addresses_of_one_ipv6_network_are_one_sender() {
+        let hops = NextHops::public_only();
+        let start = Instant::now();
+        let admitted = (0..240u32)
+            .filter(|&n| {
+                let sender = from(&format!("2a01:e0a:1:1::{n:x}"));
+                let dead = at(&format!("93.184.{}.{}:443", n / 250, 1 + n % 250));
+                hops.admit_dial_at(dead, sender, start).is_ok()
+            })
+            .count();
+        assert_eq!(admitted as u32, UNPROVEN_PER_SOURCE);
+    }
+
+    #[test]
+    fn a_restarted_relay_still_knows_the_fleet() {
+        let start = Instant::now();
+        let day = 20_000 * DAY_SECS;
+        let before = NextHops::public_only();
+        for relay in FLEET {
+            before.handshaken_at(at(relay), None, start);
+        }
+        let kept = before.encode_at(start, day + 3600);
+        assert_eq!(kept.lines().count(), FLEET.len());
+        assert!(kept.lines().all(|l| l.ends_with(" 20000")), "{kept}");
+
+        let after = NextHops::public_only();
+        assert_eq!(
+            after.restore_at(&kept, start, day + 6 * DAY_SECS),
+            FLEET.len()
+        );
+        for n in 0..240u32 {
+            let sender = from(&format!("9.9.0.{}", 1 + n / 30));
+            let dead = at(&format!("93.184.{}.{}:443", n / 250, 1 + n % 250));
+            let _ = after.admit_dial_at(dead, sender, start);
+        }
+        for relay in FLEET {
+            assert_eq!(
+                after.admit_dial_at(at(relay), from(STRANGER), start),
+                Ok(())
+            );
+        }
+        assert!(after.knows("144.24.205.188".parse().unwrap()));
+        assert!(!after.knows(STRANGER.parse().unwrap()));
+        let late = NextHops::public_only();
+        assert_eq!(late.restore_at(&kept, start, day + 7 * DAY_SECS), 0);
+        let junk = "127.0.0.1:1 20000\nnot a line\n10.0.0.1:1 20000\n";
+        assert_eq!(late.restore_at(junk, start, day), 0);
+    }
+
+    #[test]
+    fn the_known_next_hops_go_to_the_disk_and_come_back() {
+        let dir = std::env::temp_dir().join(format!("gotham-hops-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("replay.bin.hops");
+        let before = NextHops::public_only();
+        before.handshaken(at(FLEET[0]), None);
+        let mut written = String::new();
+        before.save_if_changed(&path, &mut written).unwrap();
+        let after = NextHops::public_only();
+        assert_eq!(after.load(&path).unwrap(), 1);
+        assert_eq!(after.load(&dir.join("absent")).unwrap(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

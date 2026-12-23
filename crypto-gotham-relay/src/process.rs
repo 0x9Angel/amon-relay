@@ -115,9 +115,16 @@ impl Relay {
         self
     }
 
-    pub fn encode_replay(&self) -> Option<(Vec<u8>, std::path::PathBuf)> {
+    pub fn encode_replay(&mut self) -> Option<(Vec<u8>, std::path::PathBuf)> {
         let path = self.replay_path.clone()?;
+        if !self.replay_cache.take_dirty() {
+            return None;
+        }
         Some((crate::replay::persist::encode(&self.replay_cache), path))
+    }
+
+    pub fn replay_not_written(&mut self) {
+        self.replay_cache.mark_dirty();
     }
 
     pub fn persist_replay(&self) -> Option<std::io::Result<usize>> {
