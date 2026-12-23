@@ -27,7 +27,7 @@ KEYFILE="$STATE_DIR/relay.key"
 LOG="$STATE_DIR/relay.log"
 PLIST=/Library/LaunchDaemons/org.gotham.relay.plist
 
-GOTHAM_RELEASE_SIGNER=""
+GOTHAM_RELEASE_SIGNER="gotham-release ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIO+EQdrc7Su5fnfV9OlVw7O8Tphx5G1nXeTan0zBp4Hz"
 GOTHAM_MIN_RELEASE_TAG="v0.12.3"
 
 sha256_of() {

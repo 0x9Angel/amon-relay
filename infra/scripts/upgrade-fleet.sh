@@ -25,7 +25,7 @@ if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
   exit 2
 fi
 
-GOTHAM_RELEASE_SIGNER=""
+GOTHAM_RELEASE_SIGNER="gotham-release ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIO+EQdrc7Su5fnfV9OlVw7O8Tphx5G1nXeTan0zBp4Hz"
 GOTHAM_MIN_RELEASE_TAG="v0.12.3"
 GOTHAM_ENROLL_MAC_FROM_TAG="v0.12.4"
 

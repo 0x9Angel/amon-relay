@@ -51,7 +51,7 @@ if ($Token -and $Token -notmatch '^[A-Za-z0-9._~-]{1,256}$') {
     throw "AMON_ENROLL_TOKEN contains unexpected characters"
 }
 
-$ReleaseSigner = ""
+$ReleaseSigner = "gotham-release ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIO+EQdrc7Su5fnfV9OlVw7O8Tphx5G1nXeTan0zBp4Hz"
 $MinReleaseTag = "v0.12.3"
 
 function Test-GothamTagBelow {

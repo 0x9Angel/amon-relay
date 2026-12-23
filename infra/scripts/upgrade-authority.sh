@@ -40,7 +40,7 @@ if [[ -n "$TURN_DTLS" && "$TURN_DTLS" != off && ! "$TURN_DTLS" =~ ^$DTLS_OFFER(,
   exit 2
 fi
 
-GOTHAM_RELEASE_SIGNER=""
+GOTHAM_RELEASE_SIGNER="gotham-release ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIO+EQdrc7Su5fnfV9OlVw7O8Tphx5G1nXeTan0zBp4Hz"
 GOTHAM_MIN_RELEASE_TAG="v0.12.3"
 
 sha256_of() {
