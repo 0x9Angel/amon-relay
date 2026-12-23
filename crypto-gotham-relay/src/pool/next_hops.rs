@@ -11,6 +11,7 @@ use tracing::warn;
 
 pub const UNPROVEN_WINDOW: Duration = Duration::from_secs(60);
 pub const UNPROVEN_PER_ADDRESS: u32 = 6;
+pub const UNPROVEN_PER_ADDRESS_ALL_SOURCES: u32 = 60;
 pub const UNPROVEN_PER_SOURCE: u32 = 30;
 pub const UNPROVEN_TOTAL: u32 = 240;
 const PROVEN_TTL: Duration = Duration::from_secs(24 * 3600);
@@ -49,7 +50,8 @@ struct State {
 struct Spent {
     since: Option<Instant>,
     total: u32,
-    by_address: HashMap<IpAddr, u32>,
+    by_address: HashMap<(Option<IpAddr>, IpAddr), u32>,
+    by_address_all: HashMap<IpAddr, u32>,
     by_source: HashMap<IpAddr, u32>,
 }
 
@@ -181,19 +183,26 @@ impl NextHops {
                 ..Spent::default()
             };
         }
-        let at_address = spent.by_address.get(&addr.ip()).copied().unwrap_or(0);
+        let at_address = spent
+            .by_address
+            .get(&(source, addr.ip()))
+            .copied()
+            .unwrap_or(0);
+        let at_address_all = spent.by_address_all.get(&addr.ip()).copied().unwrap_or(0);
         let from_source = source
             .and_then(|ip| spent.by_source.get(&ip).copied())
             .unwrap_or(0);
         if spent.total >= UNPROVEN_TOTAL
             || at_address >= UNPROVEN_PER_ADDRESS
+            || at_address_all >= UNPROVEN_PER_ADDRESS_ALL_SOURCES
             || from_source >= UNPROVEN_PER_SOURCE
         {
             state.refused.over_budget = state.refused.over_budget.saturating_add(1);
             return Err(Refusal::OverBudget);
         }
         spent.total += 1;
-        spent.by_address.insert(addr.ip(), at_address + 1);
+        spent.by_address.insert((source, addr.ip()), at_address + 1);
+        spent.by_address_all.insert(addr.ip(), at_address_all + 1);
         if let Some(ip) = source {
             spent.by_source.insert(ip, from_source + 1);
         }
@@ -214,10 +223,13 @@ impl NextHops {
         if !was_proven {
             let spent = &mut state.spent;
             spent.total = spent.total.saturating_sub(1);
-            if let Some(n) = spent.by_address.get_mut(&addr.ip()) {
+            let source = source.map(|ip| ip.to_canonical());
+            if let Some(n) = spent.by_address.get_mut(&(source, addr.ip())) {
                 *n = n.saturating_sub(1);
             }
-            let source = source.map(|ip| ip.to_canonical());
+            if let Some(n) = spent.by_address_all.get_mut(&addr.ip()) {
+                *n = n.saturating_sub(1);
+            }
             if let Some(n) = source.and_then(|ip| spent.by_source.get_mut(&ip)) {
                 *n = n.saturating_sub(1);
             }
@@ -444,6 +456,31 @@ mod tests {
     }
 
     #[test]
+    fn a_sender_that_spends_an_address_leaves_it_to_the_others_up_to_a_ceiling() {
+        let hops = NextHops::public_only();
+        let start = Instant::now();
+        let victim = at("93.184.216.34:443");
+        for _ in 0..UNPROVEN_PER_ADDRESS {
+            assert_eq!(hops.admit_dial_at(victim, from(STRANGER), start), Ok(()));
+        }
+        assert_eq!(
+            hops.admit_dial_at(victim, from(STRANGER), start),
+            Err(Refusal::OverBudget)
+        );
+        assert_eq!(hops.admit_dial_at(victim, from("8.8.8.8"), start), Ok(()));
+        let admitted = (0..200)
+            .filter(|n| {
+                let sender = from(&format!("9.9.{}.{}", n / 100, n % 100));
+                hops.admit_dial_at(victim, sender, start).is_ok()
+            })
+            .count();
+        assert_eq!(
+            admitted as u32,
+            UNPROVEN_PER_ADDRESS_ALL_SOURCES - UNPROVEN_PER_ADDRESS - 1
+        );
+    }
+
+    #[test]
     fn an_address_never_handshaken_is_dialled_a_few_times_a_window_and_a_proven_one_freely() {
         let hops = NextHops::public_only();
         let start = Instant::now();
@@ -453,9 +490,9 @@ mod tests {
             assert_eq!(hops.admit_dial_at(port, from(STRANGER), start), Ok(()));
         }
         assert_eq!(
-            hops.admit_dial_at(victim, from("8.8.8.8"), start),
+            hops.admit_dial_at(victim, from(STRANGER), start),
             Err(Refusal::OverBudget),
-            "changing the port or the sender buys nothing"
+            "changing the port buys nothing"
         );
         assert_eq!(hops.take_refused().over_budget, 1);
         assert_eq!(

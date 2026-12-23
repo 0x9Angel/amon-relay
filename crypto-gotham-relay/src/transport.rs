@@ -2729,6 +2729,8 @@ pub(crate) mod tests {
         Arc::new(Mutex::new(Mailbox::new(
             crypto_gotham::mailbox::MailboxPolicy {
                 max_entries_per_source: entries,
+                min_entries_per_hop: 0,
+                min_bytes_per_hop: 0,
                 ..crypto_gotham::mailbox::MailboxPolicy::default()
             },
         )))

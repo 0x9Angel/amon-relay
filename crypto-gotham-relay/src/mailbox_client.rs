@@ -1069,6 +1069,8 @@ mod tests {
         let relay_sk = clamped_sk(&mut rng);
         let policy = MailboxPolicy {
             max_entries_per_source: 2,
+            min_entries_per_hop: 0,
+            min_bytes_per_hop: 0,
             ..MailboxPolicy::default()
         };
         let (addr, relay_pk, store) = spawn_mailbox_relay(relay_sk, policy).await;
